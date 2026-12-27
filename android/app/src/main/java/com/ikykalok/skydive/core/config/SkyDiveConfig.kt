@@ -3,7 +3,7 @@ package com.ikykalok.skydive.core.config
 import kotlinx.serialization.Serializable
 
 /**
- * Exact behavioral parity with Freefall Desktop execution modes.
+ * SkyDive v1.0.1 Execution Modes (Auto, Drive, Guide, Watch from DeskDive/OpenSky).
  */
 @Serializable
 enum class ExecutionMode(
@@ -11,45 +11,56 @@ enum class ExecutionMode(
     val shortDescription: String,
     val wireName: String
 ) {
-    BACKGROUND(
-        title = "Background",
-        shortDescription = "Acts via accessibility nodes without hijacking touch.",
+    AUTO(
+        title = "Auto",
+        shortDescription = "Smart tap/type via Accessibility with gesture fallback.",
         wireName = "background"
-    ),
-    DRY_RUN(
-        title = "Dry-run",
-        shortDescription = "Plans steps and marks targets; clicks nothing.",
-        wireName = "dry-run"
     ),
     DRIVE(
         title = "Drive",
-        shortDescription = "Opt-in real touch gestures. Touching stops it.",
+        shortDescription = "Visible arrow glides and performs touch gestures.",
         wireName = "drive"
     ),
     GUIDE(
         title = "Guide",
-        shortDescription = "Explains and draws arrows/circles. Never acts.",
+        shortDescription = "Points and draws on screen only — never clicks.",
         wireName = "guide"
+    ),
+    WATCH(
+        title = "Watch",
+        shortDescription = "Passively monitors screen and alerts when ready.",
+        wireName = "watch"
     )
+}
+
+@Serializable
+enum class ControlPacing(val label: String, val delayMs: Long) {
+    FAST("Fast (350ms)", 350L),
+    BALANCED("Balanced (600ms)", 600L),
+    CAREFUL("Careful (900ms)", 900L)
 }
 
 @Serializable
 enum class SttEngine(val id: String, val label: String) {
     ON_DEVICE("on-device", "On-Device (Android)"),
-    OPENAI("openai:gpt-4o-mini-transcribe", "OpenAI Whisper/Transcribe"),
+    OPENAI("openai:gpt-4o-mini-transcribe", "OpenAI Transcribe"),
     GROQ("groq:whisper-large-v3-turbo", "Groq Whisper Turbo"),
-    DEEPSEEK("deepseek:asr", "DeepSeek ASR"),
-    GEMINI("gemini:gemini-2.5-flash", "Google Gemini Audio"),
-    CUSTOM("openai-compatible:whisper-1", "Custom OpenAI-Compatible"),
-    WHISPER_LOCAL("whisper-local:whisper-1", "Offline Whisper (Local)")
+    GEMINI("gemini:gemini-2.5-flash", "Gemini Audio")
 }
 
 @Serializable
-enum class HudPlacement(val label: String) {
-    TOP_CENTER("Top Center (Around Cutout)"),
-    TOP_LEFT("Top Left"),
-    TOP_RIGHT("Top Right")
-}
+data class WorkflowStep(
+    val action: String,
+    val expectText: String = ""
+)
+
+@Serializable
+data class SavedWorkflow(
+    val id: String,
+    val title: String,
+    val triggerPhrase: String,
+    val steps: List<WorkflowStep>
+)
 
 @Serializable
 data class VoiceMacro(
@@ -59,70 +70,69 @@ data class VoiceMacro(
 
 @Serializable
 data class SkyDiveSettings(
-    // Onboarding & Privacy Disclosure
-    val onboardingComplete: Boolean = false,
-    val disclosureAccepted: Boolean = false,
+    // API Connection (auto-populated by 1-Box Connect!)
+    val apiConnected: Boolean = false,
+    val providerId: String = "",
+    val providerDisplayName: String = "",
+    val baseUrl: String = "",
+    val plannerSpec: String = "",
+    val modelId: String = "",
+    val modelSupportsVision: Boolean = true,
+    val lastLatencyMs: Long = 0L,
+    val availableModels: List<String> = emptyList(),
 
-    // 1. API & Models
-    val providerId: String = "freellmapi",
-    val baseUrl: String = "http://127.0.0.1:31415/v1",
-    val plannerSpec: String = "freellmapi:auto:smart",
-    val deciderSpec: String = "freellmapi:auto:fast",
-    val liveModelSpec: String = "gemini-live:gemini-live-1",
-    val customHeadersJson: String = "{}",
-
-    // 2. Modes & Agent Behavior
-    val defaultMode: ExecutionMode = ExecutionMode.BACKGROUND,
-    val driveAllowed: Boolean = false,
+    // Modes, Pointer & Execution
+    val defaultMode: ExecutionMode = ExecutionMode.AUTO,
+    val showPointerArrow: Boolean = true,
+    val pacing: ControlPacing = ControlPacing.BALANCED,
+    val maxStepsPerTask: Int = 15,
+    val loopGuardEnabled: Boolean = true,
     val instantCommandsEnabled: Boolean = true,
-    val streamingDispatch: Boolean = true,
-    val maxTurns: Int = 8,
-    val maxSeconds: Int = 120,
-    val speedFactor: Float = 0.5f, // 0 = Careful, 1 = Fast
-    val remoteBrainEnabled: Boolean = false,
-    val remoteBrainUrl: String = "ws://127.0.0.1:8765/v1/session",
+    val showNumberedControlsShortcut: Boolean = true,
 
-    // 3. Voice & Language
+    // Voice & Language
     val sttEngine: SttEngine = SttEngine.ON_DEVICE,
-    val sttLanguage: String = "auto", // ISO 639-1 or "auto" or "hi-Latn"
-    val liveVoiceMode: Boolean = false,
+    val sttLanguage: String = "auto",
     val spokenReplies: Boolean = false,
+    val sayStopEnabled: Boolean = true,
+    val autoMuteInSettings: Boolean = true,
     val volumeKillSwitchEnabled: Boolean = true,
-    val volumeTriggerEnabled: Boolean = false,
 
-    // 4. Top HUD & Experience
+    // HUD & Experience
     val topHudEnabled: Boolean = true,
-    val hudPlacement: HudPlacement = HudPlacement.TOP_CENTER,
-    val showStreamingResponses: Boolean = true,
-    val showElapsedTimer: Boolean = true,
-    val soundCuesEnabled: Boolean = false,
-    val soundVolume: Float = 0.4f,
+    val hapticsEnabled: Boolean = true,
     val reducedMotion: Boolean = false,
 
-    // 5. Safety & Privacy
-    val privateModeEnabled: Boolean = false,
-    val privateAppPackage: String = "",
-    val privateAppLabel: String = "",
+    // Safety & Privacy (payments, logins, OTPs & signatures ALWAYS ask!)
+    val disclosureAccepted: Boolean = true,
     val confirmSend: Boolean = true,
     val confirmDelete: Boolean = true,
     val confirmCloseOrUninstall: Boolean = true,
-    val confirmCountdownSeconds: Int = 5,
+    val confirmCountdownSeconds: Int = 8,
+    val privateModeEnabled: Boolean = false,
+    val privateAppPackage: String = "",
     val hidePasswordsAndManagers: Boolean = true,
-    val appNotes: Map<String, String> = emptyMap(),
 
     // Capture Tuning
-    val maxFrameEdge: Int = 1080,
-    val jpegQuality: Int = 70,
+    val jpegQuality: Int = 68,
     val frameDiffThreshold: Float = 1.5f,
 
-    // Smart Performance, Failover & Custom Routines
-    val autoFailoverEnabled: Boolean = true,
-    val fallbackModelSpec: String = "freellmapi:auto:fast",
-    val hapticsEnabled: Boolean = true,
+    // OpenSky Workflows & Macros
     val voiceMacros: List<VoiceMacro> = listOf(
-        VoiceMacro("morning brief", "Summarize what is visible on my screen concisely"),
+        VoiceMacro("morning brief", "Summarize what is visible on my screen"),
         VoiceMacro("quick scroll", "scroll down 3"),
-        VoiceMacro("go back home", "go home")
+        VoiceMacro("show buttons", "show numbers")
+    ),
+    val savedWorkflows: List<SavedWorkflow> = listOf(
+        SavedWorkflow(
+            id = "wf_youtube_lofi",
+            title = "YouTube Search",
+            triggerPhrase = "play lofi on youtube",
+            steps = listOf(
+                WorkflowStep("open \"YouTube\"", "YouTube"),
+                WorkflowStep("tap Search", "Search")
+            )
+        )
     )
 )
 
@@ -137,11 +147,15 @@ object SkyDiveLanguages {
         SupportedLanguage("es", "Spanish"),
         SupportedLanguage("fr", "French"),
         SupportedLanguage("de", "German"),
+        SupportedLanguage("pt", "Portuguese"),
+        SupportedLanguage("it", "Italian"),
+        SupportedLanguage("nl", "Dutch"),
+        SupportedLanguage("ru", "Russian"),
+        SupportedLanguage("pl", "Polish"),
         SupportedLanguage("ar", "Arabic"),
+        SupportedLanguage("bn", "Bengali"),
         SupportedLanguage("zh", "Chinese"),
         SupportedLanguage("ja", "Japanese"),
-        SupportedLanguage("ko", "Korean"),
-        SupportedLanguage("pt-BR", "Portuguese (BR)"),
-        SupportedLanguage("ru", "Russian")
+        SupportedLanguage("ko", "Korean")
     )
 }

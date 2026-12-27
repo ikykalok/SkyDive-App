@@ -3,6 +3,7 @@ package com.ikykalok.skydive
 import android.app.Application
 import com.ikykalok.skydive.core.agent.AgentController
 import com.ikykalok.skydive.core.providers.LlmClient
+import com.ikykalok.skydive.core.storage.CrashLogger
 import com.ikykalok.skydive.core.storage.RunHistoryStore
 import com.ikykalok.skydive.core.storage.SecureKeyStore
 import com.ikykalok.skydive.core.update.AppUpdater
@@ -12,11 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-/**
- * SkyDive Standalone Application container holding the Keystore-backed key store,
- * pooled HTTP/2 LLM client, voice pipeline, redacted run history, auto-updater,
- * and standalone agent controller.
- */
 class SkyDiveApplication : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,6 +41,7 @@ class SkyDiveApplication : Application() {
         super.onCreate()
         instance = this
         keyStore = SecureKeyStore(this)
+        CrashLogger.installUncaughtHandler(this) { keyStore.allSavedSecrets() }
         historyStore = RunHistoryStore(this)
         llmClient = LlmClient()
         voiceController = VoiceController(this, llmClient.httpClient)
@@ -56,18 +53,13 @@ class SkyDiveApplication : Application() {
             llmClient = llmClient,
             voiceController = voiceController
         )
-        // Warm active provider connection and check for GitHub Release updates off main thread.
         val s = agentController.currentSettings()
-        if (s.baseUrl.isNotBlank()) {
-            llmClient.warmConnection(s.baseUrl)
-        }
-        appScope.launch {
-            appUpdater.checkForUpdates()
-        }
+        if (s.baseUrl.isNotBlank()) llmClient.warmConnection(s.baseUrl)
+        appScope.launch { runCatching { appUpdater.checkForUpdates() } }
     }
 
     override fun onTerminate() {
-        voiceController.release()
+        runCatching { voiceController.release() }
         super.onTerminate()
     }
 }

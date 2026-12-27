@@ -1,8 +1,9 @@
 package com.ikykalok.skydive.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,7 +15,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -30,13 +35,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ikykalok.skydive.SkyDiveApplication
 import com.ikykalok.skydive.core.agent.HudPhase
 import com.ikykalok.skydive.core.config.ExecutionMode
+import com.ikykalok.skydive.core.providers.ApiAutoDetector
+import com.ikykalok.skydive.core.providers.DetectionResult
 import com.ikykalok.skydive.core.update.UpdateState
 import com.ikykalok.skydive.platform.accessibility.SkyDiveAccessibilityService
 import com.ikykalok.skydive.platform.overlay.TopHudOverlayService
@@ -50,7 +60,13 @@ import com.ikykalok.skydive.ui.theme.SkyDiveColors
 import kotlinx.coroutines.launch
 
 /**
- * Clean, welcoming SkyDive Main Dashboard (DESIGN.md Light Theme).
+ * SkyDive v1.0.1 Ultra-Simple Warm Stationery Home Screen:
+ * - Inline 1-Box "Paste your API key" + Connect button (ZERO Base URL clutter!)
+ * - Big Hero Start SkyDive / Stop SkyDive capsule
+ * - Ask/type task bar + Mic trigger
+ * - 4 Modes: Auto / Drive / Guide / Watch
+ * - Missing-permissions-only Readiness banner with 1-tap Fix
+ * - Seamless In-App Update banner (zero uninstall over v1.0.0!)
  */
 @Composable
 fun HomeScreen(
@@ -59,12 +75,21 @@ fun HomeScreen(
     onRequestScreenCapture: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val uiState by app.agentController.uiState.collectAsState()
     val settings by app.agentController.settings.collectAsState()
     val voiceState by app.agentController.voiceController.state.collectAsState()
     val updateState by app.appUpdater.state.collectAsState()
-    val scope = rememberCoroutineScope()
+
+    var apiKeyInput by remember { mutableStateOf("") }
+    var showKey by remember { mutableStateOf(false) }
+    var connecting by remember { mutableStateOf(false) }
+    var connectResult by remember { mutableStateOf<DetectionResult?>(null) }
     var taskText by remember { mutableStateOf("") }
+
+    val axOk = SkyDiveAccessibilityService.instance != null
+    val overlayOk = Settings.canDrawOverlays(context)
 
     Column(
         modifier = Modifier
@@ -74,7 +99,7 @@ fun HomeScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header: Wordmark + Active Provider Pill + Settings Gear
+        // Header: Wordmark + Live Connection Pill + Settings Gear
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -83,8 +108,8 @@ fun HomeScreen(
             Text("SkyDive", style = MaterialTheme.typography.displayLarge)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusPill(
-                    label = settings.plannerSpec.substringBefore(':').ifBlank { settings.providerId },
-                    ok = true,
+                    label = if (settings.apiConnected) settings.providerDisplayName.ifBlank { settings.providerId } else "Connect API",
+                    ok = settings.apiConnected,
                     onClick = onOpenSettings
                 )
                 IconButton(onClick = onOpenSettings) {
@@ -93,13 +118,13 @@ fun HomeScreen(
             }
         }
 
-        // Seamless In-App Update Banner (zero uninstall required!)
+        // Seamless In-App Update Banner (zero uninstall!)
         when (val upd = updateState) {
             is UpdateState.Available -> {
                 StationeryCard(containerColor = SkyDiveColors.CardActive, borderColor = SkyDiveColors.AccentTeal) {
                     Text("Update Available: ${upd.release.title}", style = MaterialTheme.typography.titleMedium, color = SkyDiveColors.AccentTeal)
                     if (upd.release.notes.isNotBlank()) {
-                        Text(upd.release.notes.lines().take(4).joinToString("\n"), style = MaterialTheme.typography.bodySmall, color = SkyDiveColors.Ink)
+                        Text(upd.release.notes.lines().take(3).joinToString("\n"), style = MaterialTheme.typography.bodySmall, color = SkyDiveColors.Ink)
                     }
                     CapsulePrimaryButton(
                         text = "Update Now (No Uninstall)",
@@ -110,83 +135,160 @@ fun HomeScreen(
             is UpdateState.Downloading -> {
                 StationeryCard(containerColor = SkyDiveColors.CardActive, borderColor = SkyDiveColors.AccentTeal) {
                     Text("Downloading ${upd.release.title} (${(upd.progress * 100).toInt()}%)", style = MaterialTheme.typography.titleMedium)
-                    LinearProgressIndicator(
-                        progress = { upd.progress },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = SkyDiveColors.AccentTeal
-                    )
+                    LinearProgressIndicator(progress = { upd.progress }, modifier = Modifier.fillMaxWidth(), color = SkyDiveColors.AccentTeal)
                 }
             }
             else -> {}
         }
 
-        // Live Readiness Strip
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            StatusPill(
-                label = "Accessibility",
-                ok = SkyDiveAccessibilityService.instance != null,
-                onClick = onOpenSettings
-            )
-            StatusPill(
-                label = "Top HUD",
-                ok = Settings.canDrawOverlays(context),
-                onClick = onOpenSettings
-            )
+        // 1-Box Universal API Connect Card (shown cleanly whenever not connected yet!)
+        if (!settings.apiConnected) {
+            StationeryCard(borderColor = SkyDiveColors.AccentTeal) {
+                Text("Connect Any AI API", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Paste any key (Google Gemini, NVIDIA, Anthropic, OpenAI, DeepSeek, xAI, OpenRouter, Groq & more). SkyDive detects & verifies it automatically.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = apiKeyInput,
+                    onValueChange = { apiKeyInput = it; connectResult = null },
+                    label = { Text("Paste your API key") },
+                    singleLine = true,
+                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        Row {
+                            IconButton(onClick = { showKey = !showKey }) {
+                                Icon(if (showKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = "Toggle key visibility")
+                            }
+                            IconButton(onClick = {
+                                apiKeyInput = clipboard.getText()?.text?.trim().orEmpty()
+                                connectResult = null
+                            }) {
+                                Icon(Icons.Default.ContentPaste, contentDescription = "Paste key")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                CapsulePrimaryButton(
+                    text = if (connecting) "Detecting & verifying API…" else "Connect",
+                    enabled = !connecting && apiKeyInput.isNotBlank(),
+                    onClick = {
+                        connecting = true
+                        scope.launch {
+                            val res = ApiAutoDetector.detectAndTest(app.agentController.llmClient.httpClient, apiKeyInput)
+                            connectResult = res
+                            connecting = false
+                            if (res.ok) {
+                                app.keyStore.saveApiKey(res.providerId, apiKeyInput.trim())
+                                app.agentController.updateSettings {
+                                    it.copy(
+                                        apiConnected = true,
+                                        providerId = res.providerId,
+                                        providerDisplayName = res.displayName,
+                                        baseUrl = res.baseUrl,
+                                        modelId = res.modelId,
+                                        plannerSpec = res.plannerSpec,
+                                        modelSupportsVision = res.supportsVision,
+                                        lastLatencyMs = res.latencyMs,
+                                        availableModels = res.availableModels
+                                    )
+                                }
+                                apiKeyInput = ""
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                connectResult?.let { res ->
+                    Text(
+                        text = res.summaryBadge(),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (res.ok) SkyDiveColors.AccentTeal else SkyDiveColors.ErrorCrimson
+                    )
+                }
+            }
         }
 
-        // Center Hero Start / Stop + Waveform + Quick Task Input
+        // Missing-Permissions-Only Readiness Banner (hides cleanly when all green!)
+        if (!axOk || !overlayOk) {
+            StationeryCard(containerColor = SkyDiveColors.Blush.copy(alpha = 0.45f)) {
+                Text("Quick permissions needed", style = MaterialTheme.typography.titleMedium)
+                if (!axOk) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Accessibility Control (for tapping & typing)", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
+                        CapsuleGhostButton("Fix", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } })
+                    }
+                }
+                if (!overlayOk) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Floating HUD & Navigation Arrow", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
+                        CapsuleGhostButton("Fix", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) } })
+                    }
+                }
+            }
+        }
+
+        // Center Hero Start / Stop Card
         StationeryCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (uiState.isRunning || voiceState.listening) uiState.statusText else "Ready to listen",
+                        text = if (uiState.isRunning || voiceState.listening || TopHudOverlayService.isRunning) uiState.statusText else "Ready",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = if (settings.privateModeEnabled) "Private: ${settings.privateAppLabel.ifBlank { settings.privateAppPackage }}" else "Whole screen • ${uiState.activeMode.title}",
+                        text = if (settings.apiConnected) "${settings.providerDisplayName} • ${settings.modelId}" else "Connect an API above to start",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 WaveformBars(active = voiceState.listening || uiState.phase == HudPhase.ACTING, rms = voiceState.rmsLevel)
             }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val active = uiState.isRunning || voiceState.listening
-                CapsulePrimaryButton(
-                    text = if (active) "Stop" else "Start Listening",
-                    containerColor = if (active) SkyDiveColors.ErrorCrimson else SkyDiveColors.AccentTeal,
-                    onClick = {
-                        if (active) {
-                            app.agentController.stopActiveRun()
-                        } else {
-                            if (settings.topHudEnabled) TopHudOverlayService.start(context)
-                            onRequestScreenCapture()
-                            app.agentController.startVoiceListening()
+            val active = uiState.isRunning || voiceState.listening
+            CapsulePrimaryButton(
+                text = if (active) "Stop SkyDive" else "Start SkyDive",
+                containerColor = if (active) SkyDiveColors.ErrorCrimson else SkyDiveColors.AccentTeal,
+                onClick = {
+                    if (active) {
+                        app.agentController.stopActiveRun()
+                    } else {
+                        if (!overlayOk) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) }
+                            return@CapsulePrimaryButton
                         }
-                    },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            OutlinedTextField(
-                value = taskText,
-                onValueChange = { taskText = it },
-                label = { Text("Or type a task…") },
-                singleLine = true,
+                        if (!axOk) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                            return@CapsulePrimaryButton
+                        }
+                        app.agentController.startSessionHud()
+                        onRequestScreenCapture()
+                        app.agentController.startVoiceListening()
+                    }
+                },
                 modifier = Modifier.fillMaxWidth()
             )
+
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = taskText,
+                    onValueChange = { taskText = it },
+                    label = { Text("Ask or type a task…") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = {
+                    app.agentController.startSessionHud()
+                    app.agentController.startVoiceListening()
+                }) {
+                    Icon(Icons.Default.Mic, contentDescription = "Voice", tint = SkyDiveColors.AccentTeal)
+                }
+            }
             if (taskText.isNotBlank()) {
                 CapsulePrimaryButton(
                     text = "Run Task",
                     onClick = {
-                        if (settings.topHudEnabled) TopHudOverlayService.start(context)
                         app.agentController.runPrompt(taskText)
                         taskText = ""
                     },
@@ -195,7 +297,7 @@ fun HomeScreen(
             }
         }
 
-        // Inline Response Card (streams text responses clearly!)
+        // Inline Live Response Card
         if (uiState.streamingResponse.isNotBlank() || uiState.errorText != null || uiState.recentSteps.isNotEmpty()) {
             StationeryCard(
                 containerColor = if (uiState.errorText != null) SkyDiveColors.Blush else SkyDiveColors.PaperElevated,
@@ -204,92 +306,37 @@ fun HomeScreen(
                 if (uiState.errorText != null) {
                     Text(uiState.errorText!!, color = SkyDiveColors.ErrorCrimson, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 } else {
-                    if (uiState.streamingResponse.isNotBlank()) {
-                        Text(uiState.streamingResponse, color = SkyDiveColors.Ink, fontSize = 13.5.sp)
-                    }
-                    uiState.recentSteps.takeLast(4).forEach { step ->
-                        Text("• $step", color = SkyDiveColors.CardSoftInk, fontSize = 12.sp)
-                    }
+                    if (uiState.streamingResponse.isNotBlank()) Text(uiState.streamingResponse, color = SkyDiveColors.Ink, fontSize = 13.5.sp)
+                    uiState.recentSteps.takeLast(4).forEach { step -> Text("• $step", color = SkyDiveColors.CardSoftInk, fontSize = 12.sp) }
                 }
             }
         }
 
-        // 4 Execution Modes
-        Text("Execution Mode", style = MaterialTheme.typography.titleMedium)
+        // Simple 4-Mode Selector Chips (Auto / Drive / Guide / Watch)
+        Text("Mode", style = MaterialTheme.typography.titleMedium)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeSelectorCard(
-                    title = ExecutionMode.BACKGROUND.title,
-                    description = ExecutionMode.BACKGROUND.shortDescription,
-                    selected = uiState.activeMode == ExecutionMode.BACKGROUND,
-                    onClick = { app.agentController.setMode(ExecutionMode.BACKGROUND) },
-                    modifier = Modifier.weight(1f)
-                )
-                ModeSelectorCard(
-                    title = ExecutionMode.DRY_RUN.title,
-                    description = ExecutionMode.DRY_RUN.shortDescription,
-                    selected = uiState.activeMode == ExecutionMode.DRY_RUN,
-                    onClick = { app.agentController.setMode(ExecutionMode.DRY_RUN) },
-                    modifier = Modifier.weight(1f)
-                )
+                ModeSelectorCard(ExecutionMode.AUTO.title, ExecutionMode.AUTO.shortDescription, uiState.activeMode == ExecutionMode.AUTO, true, { app.agentController.setMode(ExecutionMode.AUTO) }, Modifier.weight(1f))
+                ModeSelectorCard(ExecutionMode.DRIVE.title, ExecutionMode.DRIVE.shortDescription, uiState.activeMode == ExecutionMode.DRIVE, true, { app.agentController.setMode(ExecutionMode.DRIVE) }, Modifier.weight(1f))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeSelectorCard(
-                    title = ExecutionMode.DRIVE.title,
-                    description = if (settings.driveAllowed) ExecutionMode.DRIVE.shortDescription else "Enable in Settings > Modes",
-                    selected = uiState.activeMode == ExecutionMode.DRIVE,
-                    enabled = settings.driveAllowed,
-                    onClick = { app.agentController.setMode(ExecutionMode.DRIVE) },
-                    modifier = Modifier.weight(1f)
-                )
-                ModeSelectorCard(
-                    title = ExecutionMode.GUIDE.title,
-                    description = ExecutionMode.GUIDE.shortDescription,
-                    selected = uiState.activeMode == ExecutionMode.GUIDE,
-                    onClick = { app.agentController.setMode(ExecutionMode.GUIDE) },
-                    modifier = Modifier.weight(1f)
-                )
+                ModeSelectorCard(ExecutionMode.GUIDE.title, ExecutionMode.GUIDE.shortDescription, uiState.activeMode == ExecutionMode.GUIDE, true, { app.agentController.setMode(ExecutionMode.GUIDE) }, Modifier.weight(1f))
+                ModeSelectorCard(ExecutionMode.WATCH.title, ExecutionMode.WATCH.shortDescription, uiState.activeMode == ExecutionMode.WATCH, true, { app.agentController.setMode(ExecutionMode.WATCH) }, Modifier.weight(1f))
             }
         }
 
-        // Quick Commands Strip
-        Text("Quick Commands", style = MaterialTheme.typography.titleMedium)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("Scroll down", "Open Calculator", "Go back").forEach { cmd ->
-                CapsuleGhostButton(
-                    text = cmd,
-                    onClick = {
-                        if (settings.topHudEnabled) TopHudOverlayService.start(context)
-                        app.agentController.runPrompt(cmd)
-                    }
-                )
-            }
-        }
-
-        // Recent Command Replay & Latency Pill
-        val recentHistory = remember(uiState.isRunning) { app.historyStore.list().take(3) }
-        if (recentHistory.isNotEmpty()) {
-            Text("Recent Replay", style = MaterialTheme.typography.titleMedium)
-            recentHistory.forEach { entry ->
+        // Recent Tasks Replay
+        val recent = remember(uiState.isRunning) { app.historyStore.list().take(3) }
+        if (recent.isNotEmpty()) {
+            Text("Recent Tasks", style = MaterialTheme.typography.titleMedium)
+            recent.forEach { entry ->
                 StationeryCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(entry.prompt, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = SkyDiveColors.Ink)
-                            val ms = if (entry.providerSpec == "local:instant") "${entry.clocks.dispatchMs}ms instant"
-                            else "${entry.clocks.feedbackMs}ms • ${entry.mode}"
-                            Text(ms, fontSize = 11.sp, color = SkyDiveColors.SoftInk)
+                            Text("${entry.status} • ${entry.clocks.feedbackMs.coerceAtLeast(entry.clocks.dispatchMs)}ms", fontSize = 11.sp, color = SkyDiveColors.SoftInk)
                         }
-                        CapsuleGhostButton("Replay", onClick = {
-                            if (settings.topHudEnabled) TopHudOverlayService.start(context)
-                            app.agentController.runPrompt(entry.prompt)
-                        })
+                        CapsuleGhostButton("Replay", onClick = { app.agentController.runPrompt(entry.prompt) })
                     }
                 }
             }

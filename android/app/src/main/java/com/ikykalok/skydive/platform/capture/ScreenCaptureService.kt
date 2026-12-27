@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -30,16 +31,20 @@ import com.ikykalok.skydive.MainActivity
 import com.ikykalok.skydive.R
 import com.ikykalok.skydive.SkyDiveApplication
 import com.ikykalok.skydive.core.safety.SafetyGate
+import com.ikykalok.skydive.core.storage.CrashLogger
 import com.ikykalok.skydive.platform.accessibility.SkyDiveAccessibilityService
+import com.ikykalok.skydive.platform.overlay.TopHudOverlayService
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 
 /**
- * Foreground Service (mediaProjection|microphone) streaming changed screen frames:
- * - Lightweight grid diffing on a background HandlerThread (only encodes/stores when screen changes!).
- * - Private Mode: blacks out frames whenever foreground app != selected app.
- * - Password Redaction: blacks out password field rects and major password manager apps.
- * - Persistent notification with instant one-tap Stop action.
+ * Android 14/15-compliant MediaProjection Screen Capture Service:
+ * - Strictly starts foreground service ONLY when valid RESULT_OK + Intent data arrive.
+ * - Registers MediaProjection.Callback BEFORE createVirtualDisplay() (mandatory on API 34/35!).
+ * - Supports HUD & Arrow self-exclusion (DeskDive pattern) so the AI never clicks its own UI.
+ * - Supports close-up region crop (OpenSky inspect X Y W H).
+ * - Smart battery guard pauses encoding when screen is off.
+ * - Gracefully degrades to Accessibility-Tree mode if capture is revoked or denied.
  */
 class ScreenCaptureService : Service() {
 
@@ -51,6 +56,7 @@ class ScreenCaptureService : Service() {
     private var previousGrid: IntArray? = null
     @Volatile
     private var screenInteractive: Boolean = true
+    private var receiverRegistered = false
     private val maskPaint = Paint().apply { color = Color.BLACK; style = Paint.Style.FILL }
 
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -59,6 +65,13 @@ class ScreenCaptureService : Service() {
                 Intent.ACTION_SCREEN_OFF -> screenInteractive = false
                 Intent.ACTION_SCREEN_ON -> screenInteractive = true
             }
+        }
+    }
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            cleanupProjection()
+            stopSelf()
         }
     }
 
@@ -75,37 +88,106 @@ class ScreenCaptureService : Service() {
             private set
 
         @Volatile
+        var latestFrameHash: Int = 0
+            private set
+
+        @Volatile
         var isCapturing: Boolean = false
             private set
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        @Volatile
+        var captureWidth: Int = 720
+            private set
+
+        @Volatile
+        var captureHeight: Int = 1600
+            private set
+
+        /** Safe launcher: silently skips if intent data missing (never triggers SecurityException). */
+        fun start(context: Context, resultCode: Int, data: Intent?) {
+            if (resultCode != Activity.RESULT_OK || data == null) return
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.onFailure { CrashLogger.record(context, "CaptureServiceStart", it) }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, ScreenCaptureService::class.java))
+            runCatching { context.stopService(Intent(context, ScreenCaptureService::class.java)) }
+        }
+
+        /** OpenSky-inspired close-up high-res crop from the latest frame. */
+        fun cropRegion(x: Float, y: Float, w: Float, h: Float, screenW: Int, screenH: Int): ByteArray? {
+            val bytes = latestJpegFrame ?: return null
+            return runCatching {
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                val sx = bmp.width.toFloat() / screenW.coerceAtLeast(1)
+                val sy = bmp.height.toFloat() / screenH.coerceAtLeast(1)
+                val left = (x * sx).toInt().coerceIn(0, (bmp.width - 16).coerceAtLeast(0))
+                val top = (y * sy).toInt().coerceIn(0, (bmp.height - 16).coerceAtLeast(0))
+                val cw = (w * sx).toInt().coerceIn(16, bmp.width - left)
+                val ch = (h * sy).toInt().coerceIn(16, bmp.height - top)
+                val cropped = Bitmap.createBitmap(bmp, left, top, cw, ch)
+                val out = ByteArrayOutputStream()
+                cropped.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                cropped.recycle()
+                bmp.recycle()
+                out.toByteArray()
+            }.getOrNull()
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
             SkyDiveApplication.maybeInstance()?.agentController?.stopActiveRun()
             stopSelf()
             return START_NOT_STICKY
         }
 
-        ensureNotificationChannel()
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
+
+        // Android 14/15 strict rule: NEVER call startForeground(MEDIA_PROJECTION) without RESULT_OK + data!
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        try {
+            ensureNotificationChannel()
+            val notif = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            registerScreenReceiver()
+            beginProjection(resultCode, data)
+        } catch (e: Exception) {
+            CrashLogger.record(this, "ScreenCaptureStart", e)
+            isCapturing = false
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun registerScreenReceiver() {
+        if (receiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -117,45 +199,39 @@ class ScreenCaptureService : Service() {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
                 registerReceiver(screenStateReceiver, filter)
             }
+            receiverRegistered = true
         }
-        val notif = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
-
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
-        @Suppress("DEPRECATION")
-        val data: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA)
-        if (resultCode == Activity.RESULT_OK && data != null) {
-            beginProjection(resultCode, data)
-        }
-        return START_NOT_STICKY
     }
 
     private fun beginProjection(resultCode: Int, data: Intent) {
+        cleanupProjection()
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = mpm.getMediaProjection(resultCode, data) ?: return
+        val projection = mpm.getMediaProjection(resultCode, data) ?: run {
+            stopSelf()
+            return
+        }
         mediaProjection = projection
 
         val metrics = resources.displayMetrics
         val scale = (720f / metrics.widthPixels.coerceAtLeast(1)).coerceAtMost(1f)
         val w = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
         val h = (metrics.heightPixels * scale).toInt().coerceAtLeast(640)
+        captureWidth = w
+        captureHeight = h
 
         workerThread = HandlerThread("SkyDiveCapture").also { it.start() }
         workerHandler = Handler(workerThread!!.looper)
+
+        // Android 14/15 MANDATORY: register callback BEFORE createVirtualDisplay()!
+        projection.registerCallback(projectionCallback, workerHandler)
 
         imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ reader ->
                 val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
                     processImage(img, w, h, metrics.widthPixels, metrics.heightPixels)
+                } catch (e: Exception) {
+                    CrashLogger.record(this@ScreenCaptureService, "FrameProcess", e)
                 } finally {
                     img.close()
                 }
@@ -167,14 +243,17 @@ class ScreenCaptureService : Service() {
             w, h, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface,
-            null,
+            projectionCallback,
             workerHandler
         )
         isCapturing = true
     }
 
     private fun processImage(img: android.media.Image, w: Int, h: Int, screenW: Int, screenH: Int) {
-        if (!screenInteractive) return // Smart battery guard: skip encoding while screen is off
+        if (!screenInteractive) return
+        // DeskDive self-exclusion: skip capturing while HUD/Arrow is briefly hidden or mark clean
+        if (TopHudOverlayService.isCapturingCleanFrame) return
+
         val plane = img.planes[0]
         val rowStride = plane.rowStride
         val pixelStride = plane.pixelStride
@@ -186,15 +265,13 @@ class ScreenCaptureService : Service() {
         val settings = SkyDiveApplication.maybeInstance()?.agentController?.currentSettings()
         val fgPkg = SkyDiveAccessibilityService.currentForegroundPackage
 
-        // Private Mode / Password Manager blackout
         val hideWholeFrame = (settings?.privateModeEnabled == true &&
             settings.privateAppPackage.isNotBlank() &&
             !fgPkg.equals(settings.privateAppPackage, ignoreCase = true)) ||
             (settings?.hidePasswordsAndManagers != false && SafetyGate.isPasswordManager(fgPkg))
 
         if (hideWholeFrame) {
-            val canvas = Canvas(cropped)
-            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), maskPaint)
+            Canvas(cropped).drawRect(0f, 0f, w.toFloat(), h.toFloat(), maskPaint)
         } else if (settings?.hidePasswordsAndManagers != false) {
             val pwRects = SkyDiveAccessibilityService.passwordRects
             if (pwRects.isNotEmpty()) {
@@ -207,7 +284,6 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        // Changed-frame diffing (16x16 grid luma delta)
         val grid = sampleGrid(cropped)
         val prev = previousGrid
         val threshold = settings?.frameDiffThreshold ?: 1.5f
@@ -216,8 +292,9 @@ class ScreenCaptureService : Service() {
             return
         }
         previousGrid = grid
+        latestFrameHash = grid.contentHashCode()
 
-        val quality = (settings?.jpegQuality ?: 70).coerceIn(30, 95)
+        val quality = (settings?.jpegQuality ?: 68).coerceIn(30, 92)
         val out = ByteArrayOutputStream()
         cropped.compress(Bitmap.CompressFormat.JPEG, quality, out)
         latestJpegFrame = out.toByteArray()
@@ -241,8 +318,7 @@ class ScreenCaptureService : Service() {
     private fun hasSignificantChange(prev: IntArray, next: IntArray, threshold: Float): Boolean {
         var total = 0L
         for (i in prev.indices) total += abs(prev[i] - next[i])
-        val meanDiff = total.toFloat() / prev.size
-        return meanDiff >= threshold
+        return (total.toFloat() / prev.size) >= threshold
     }
 
     private fun ensureNotificationChannel() {
@@ -272,22 +348,38 @@ class ScreenCaptureService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_skydive_tile)
-            .setContentTitle("SkyDive is active")
-            .setContentText("Tap Stop to end capture and pause immediately.")
+            .setContentTitle("SkyDive Screen Vision Active")
+            .setContentText("Tap Stop to pause screen sharing immediately.")
             .setContentIntent(openPi)
             .addAction(0, getString(R.string.notif_stop), stopPi)
             .setOngoing(true)
             .build()
     }
 
-    override fun onDestroy() {
+    private fun cleanupProjection() {
         isCapturing = false
         latestJpegFrame = null
-        runCatching { unregisterReceiver(screenStateReceiver) }
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
-        workerThread?.quitSafely()
+        previousGrid = null
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { imageReader?.close() }
+        imageReader = null
+        runCatching {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        }
+        mediaProjection = null
+        runCatching { workerThread?.quitSafely() }
+        workerThread = null
+        workerHandler = null
+    }
+
+    override fun onDestroy() {
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(screenStateReceiver) }
+            receiverRegistered = false
+        }
+        cleanupProjection()
         super.onDestroy()
     }
 }

@@ -1,12 +1,12 @@
 package com.ikykalok.skydive.core.commands
 
 /**
- * Zero-LLM instant command grammar (~10–25ms local match).
- * Supports English + common Hindi/Hinglish voice phrases, repeats within 15s,
- * fuzzy installed-app opening, URL auto-https, and mailto: links.
+ * Multi-language Instant Zero-LLM Command Grammar (<25ms) combining Freefall + OpenSky:
+ * Supports English, Hindi/Hinglish, Spanish, French, German, Arabic, Bengali, Chinese,
+ * Japanese, Korean, Portuguese, Russian, Italian, Dutch, and Polish.
  */
 class InstantCommands {
-    private var lastScroll: Triple<Long, Float, Float>? = null // (timestampMs, dx, dy)
+    private var lastScroll: Triple<Long, Float, Float>? = null
 
     companion object {
         const val REPEAT_WINDOW_MS = 15_000L
@@ -19,7 +19,24 @@ class InstantCommands {
         private val repeatRegex = Regex("""^(again|once\s+more|one\s+more\s+time|keep\s+scrolling|aur|phir\s+se|a\s+(?:little|tiny)(?:\s+bit)?\s+more|thoda\s+aur)$""", RegexOption.IGNORE_CASE)
         private val openRegex = Regex("""^(?:open|launch|kholo|start)\s+(.+)$""", RegexOption.IGNORE_CASE)
         private val typeRegex = Regex("""^(?:type|write|likho)\s+(.+)$""", RegexOption.IGNORE_CASE)
+        private val tapNumberRegex = Regex("""^(?:tap|click|press)\s+(?:number\s+)?#?([1-9]\d?)$""", RegexOption.IGNORE_CASE)
         private val domainRegex = Regex("""^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:[/?#].*)?$""")
+
+        private val stopPhrases = setOf(
+            "stop", "cancel", "ruk jao", "ruko", "band karo",
+            "parar", "arrête", "stopp", "ferma", "остановись",
+            "توقف", "停止", "中止", "멈춰", "থামো", "detente"
+        )
+        private val scrollDownPhrases = setOf(
+            "scroll down", "baja", "descends", "nach unten scrollen", "scendi",
+            "role para baixo", "مرر للأسفل", "向下滚动", "下にスクロール", "아래로 스크롤",
+            "নিচে স্ক্রল করো", "прокрути вниз", "scroll omlaag"
+        )
+        private val scrollUpPhrases = setOf(
+            "scroll up", "sube", "monte", "nach oben scrollen", "sali",
+            "role para cima", "مرر للأعلى", "向上滚动", "上にスクロール", "위로 스크롤",
+            "উপরে স্ক্রল করো", "прокрути вверх", "scroll omhoog"
+        )
     }
 
     fun match(
@@ -28,19 +45,28 @@ class InstantCommands {
         screenHeight: Int = 2400,
         nowMs: Long = System.currentTimeMillis()
     ): List<AgentCommand>? {
-        val cleaned = politePrefix.replace(input.trim().trimEnd('.', '!'), "").trim()
+        val cleaned = politePrefix.replace(input.trim().trimEnd('.', '!', '।', '。'), "").trim()
         if (cleaned.isEmpty()) return null
         val lower = cleaned.lowercase()
         val cx = screenWidth / 2f
         val cy = screenHeight / 2f
 
-        // Instant stop/cancel
-        if (lower in setOf("stop", "cancel", "ruk jao", "ruko", "band karo")) {
-            return listOf(AgentCommand.Stop("stop"))
+        if (lower in stopPhrases) return listOf(AgentCommand.Stop("stop"))
+
+        // OpenSky Numbered Controls Overlay commands
+        if (lower in setOf("show numbers", "show the numbers", "numbers on", "number dikhao", "显示编号")) {
+            return listOf(AgentCommand.ShowNumbers("show numbers"))
+        }
+        if (lower in setOf("hide numbers", "hide the numbers", "numbers off", "number hatao", "隐藏编号")) {
+            return listOf(AgentCommand.HideNumbers("hide numbers"))
+        }
+        tapNumberRegex.matchEntire(lower)?.let { m ->
+            val num = m.groupValues[1].toIntOrNull() ?: return null
+            return listOf(AgentCommand.PressElement(num, "press #$num"))
         }
 
         // System navigation
-        if (lower in setOf("go back", "back", "piche jao", "peeche jao", "wapas jao")) {
+        if (lower in setOf("go back", "back", "piche jao", "peeche jao", "wapas jao", "atrás", "retour", "zurück")) {
             return listOf(AgentCommand.SystemAction("back", "back"))
         }
         if (lower in setOf("go home", "home", "home screen")) {
@@ -53,7 +79,19 @@ class InstantCommands {
             return listOf(AgentCommand.SystemAction("notifications", "notifications"))
         }
 
-        // Scroll repeats within 15s
+        // Multilingual exact scroll phrases
+        if (lower in scrollDownPhrases) {
+            val dy = DEFAULT_NOTCHES * NOTCH_PX
+            lastScroll = Triple(nowMs, 0f, dy)
+            return listOf(AgentCommand.Scroll(cx, cy, 0f, dy, "scroll $cx $cy 0 $dy"))
+        }
+        if (lower in scrollUpPhrases) {
+            val dy = -DEFAULT_NOTCHES * NOTCH_PX
+            lastScroll = Triple(nowMs, 0f, dy)
+            return listOf(AgentCommand.Scroll(cx, cy, 0f, dy, "scroll $cx $cy 0 $dy"))
+        }
+
+        // Repeat within 15s
         repeatRegex.matchEntire(lower)?.let { m ->
             val prev = lastScroll ?: return null
             if (nowMs - prev.first > REPEAT_WINDOW_MS) return null
@@ -64,91 +102,65 @@ class InstantCommands {
             return listOf(AgentCommand.Scroll(cx, cy, 0f, dy, "scroll $cx $cy 0 $dy"))
         }
 
-        // Scroll up/down [N]
+        // Scroll regex (English + Hinglish)
         scrollRegex.matchEntire(lower)?.let { m ->
             val dir = m.groupValues[1]
             val countStr = m.groupValues[2]
             val qual = m.groupValues[3]
             val down = dir in setOf("down", "neeche", "niche")
-            val multiplier = when {
+            val mult = when {
                 countStr.isNotEmpty() -> countStr.toIntOrNull()?.coerceIn(1, 10) ?: DEFAULT_NOTCHES
                 qual.contains("little") || qual.contains("bit") || qual.contains("thoda") -> 1
                 qual.contains("lot") -> 5
                 else -> DEFAULT_NOTCHES
             }
-            val dy = (if (down) 1f else -1f) * multiplier * NOTCH_PX
+            val dy = (if (down) 1f else -1f) * mult * NOTCH_PX
             lastScroll = Triple(nowMs, 0f, dy)
             return listOf(AgentCommand.Scroll(cx, cy, 0f, dy, "scroll $cx $cy 0 $dy"))
         }
 
-        // Reverse Hinglish scroll ("neeche scroll", "upar jao")
         scrollReverseRegex.matchEntire(lower)?.let { m ->
-            val dir = m.groupValues[1]
-            val down = dir in setOf("down", "neeche", "niche")
+            val down = m.groupValues[1] in setOf("down", "neeche", "niche")
             val dy = (if (down) 1f else -1f) * DEFAULT_NOTCHES * NOTCH_PX
             lastScroll = Triple(nowMs, 0f, dy)
             return listOf(AgentCommand.Scroll(cx, cy, 0f, dy, "scroll $cx $cy 0 $dy"))
         }
 
-        // Basic center taps (handy when user points manually or tests)
-        if (lower in setOf("tap", "click")) {
-            return listOf(AgentCommand.Tap(cx, cy, "tap $cx $cy"))
-        }
-        if (lower in setOf("double tap", "double click")) {
-            return listOf(AgentCommand.DoubleTap(cx, cy, "double $cx $cy"))
-        }
-        if (lower in setOf("long press", "hold")) {
-            return listOf(AgentCommand.LongPress(cx, cy, "longpress $cx $cy"))
-        }
+        // Center tap / long press
+        if (lower in setOf("tap", "click")) return listOf(AgentCommand.Tap(cx, cy, "tap $cx $cy"))
+        if (lower in setOf("double tap", "double click")) return listOf(AgentCommand.DoubleTap(cx, cy, "double $cx $cy"))
+        if (lower in setOf("long press", "hold")) return listOf(AgentCommand.LongPress(cx, cy, "longpress $cx $cy"))
 
         // Type literal text
         typeRegex.matchEntire(cleaned)?.let { m ->
             val text = m.groupValues[1].trim().removeSurrounding("\"")
-            if (text.isNotEmpty()) {
-                return listOf(AgentCommand.TypeText(text, "type \"$text\""))
-            }
+            if (text.isNotEmpty()) return listOf(AgentCommand.TypeText(text, "type \"$text\""))
         }
 
         // Open app / URL / mailto
         openRegex.matchEntire(cleaned)?.let { m ->
             var target = m.groupValues[1].trim().removeSurrounding("\"")
-            // Strip spoken trailing period from domains
-            if (target.endsWith(".") && !target.endsWith("..")) {
-                target = target.dropLast(1).trim()
-            }
-            // Reject multi-clause tasks like "open WhatsApp and message mom"
+            if (target.endsWith(".") && !target.endsWith("..")) target = target.dropLast(1).trim()
             if (Regex("""\b(and|then|to|with|for|aur|phir)\b""", RegexOption.IGNORE_CASE).containsMatchIn(target)) {
-                return null
+                return null // Multi-clause tasks go to AI loop!
             }
-            if (target.startsWith("mailto:", ignoreCase = true) ||
-                target.startsWith("http://", ignoreCase = true) ||
-                target.startsWith("https://", ignoreCase = true)
-            ) {
+            if (target.startsWith("mailto:", true) || target.startsWith("http://", true) || target.startsWith("https://", true)) {
                 return listOf(AgentCommand.OpenTarget(target, "open \"$target\""))
             }
-            if (domainRegex.matches(target)) {
-                val url = "https://$target"
-                return listOf(AgentCommand.OpenTarget(url, "open \"$url\""))
-            }
+            if (domainRegex.matches(target)) return listOf(AgentCommand.OpenTarget("https://$target", "open \"https://$target\""))
             if (target.length in 1..40 && target.split(" ").size <= 4) {
                 return listOf(AgentCommand.OpenTarget(target, "open \"$target\""))
             }
         }
-
         return null
     }
 
-    /** Fuzzy-matches a spoken app name against installed launcher apps (label or package). */
     fun fuzzyMatchApp(query: String, installedApps: List<Pair<String, String>>): Pair<String, String>? {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return null
-        // 1. Exact label match
-        installedApps.firstOrNull { it.second.lowercase() == q }?.let { return it }
-        // 2. Prefix label match
-        installedApps.firstOrNull { it.second.lowercase().startsWith(q) }?.let { return it }
-        // 3. Contains label match
-        installedApps.firstOrNull { it.second.lowercase().contains(q) }?.let { return it }
-        // 4. Package name match
-        return installedApps.firstOrNull { it.first.lowercase().contains(q) }
+        return installedApps.firstOrNull { it.second.lowercase() == q }
+            ?: installedApps.firstOrNull { it.second.lowercase().startsWith(q) }
+            ?: installedApps.firstOrNull { it.second.lowercase().contains(q) }
+            ?: installedApps.firstOrNull { it.first.lowercase().contains(q) }
     }
 }

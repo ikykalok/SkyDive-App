@@ -7,23 +7,23 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Floating Top Dynamic HUD & Guide Overlay -->
+    <!-- Floating Top HUD, Animated Navigation Arrow & Numbered Controls Overlay -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
-    <!-- Foreground Service (Screen Vision + Mic) -->
+    <!-- Foreground Services (strict Android 14/15 separation!) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- In-App Seamless Auto-Updater (in-place APK updates via FileProvider) -->
+    <!-- Seamless In-App Auto-Updater (updates in-place with zero uninstall!) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Haptics & keep screen awake while active -->
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Allow discovering launcher apps for instant "open <App Name>" commands -->
+    <!-- Discover launcher apps & speech services for instant commands -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -62,7 +62,7 @@
             </intent-filter>
         </activity>
 
-        <!-- FileProvider for seamless in-app APK updates (no uninstall required!) -->
+        <!-- FileProvider for seamless in-app APK updates -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -87,18 +87,23 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <!-- Screen Capture & Changed-Frame Streaming Foreground Service -->
+        <!-- Screen Capture Foreground Service (strictly mediaProjection ONLY) -->
         <service
             android:name=".platform.capture.ScreenCaptureService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|microphone" />
+            android:foregroundServiceType="mediaProjection" />
 
-        <!-- Top Floating Dynamic Status & Text-Response HUD + Guide Overlay -->
+        <!-- Top Floating HUD + Animated Arrow + Numbered Controls Overlay (specialUse: zero SecurityException!) -->
         <service
             android:name=".platform.overlay.TopHudOverlayService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="floating_ai_assistant_hud" />
+        </service>
 
-        <!-- Quick Settings Tile to start/stop listening from anywhere -->
+        <!-- Quick Settings Tile -->
         <service
             android:name=".platform.tile.SkyDiveTileService"
             android:exported="true"

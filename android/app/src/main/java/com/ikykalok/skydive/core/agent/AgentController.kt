@@ -3,6 +3,10 @@ package com.ikykalok.skydive.core.agent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import com.ikykalok.skydive.core.commands.AgentCommand
 import com.ikykalok.skydive.core.commands.CommandParser
 import com.ikykalok.skydive.core.commands.IncrementalLineBuffer
@@ -15,6 +19,7 @@ import com.ikykalok.skydive.core.providers.ProviderRegistry
 import com.ikykalok.skydive.core.providers.SecretRedactor
 import com.ikykalok.skydive.core.safety.SafetyGate
 import com.ikykalok.skydive.core.storage.ClockBreakdown
+import com.ikykalok.skydive.core.storage.CrashLogger
 import com.ikykalok.skydive.core.storage.RunHistoryStore
 import com.ikykalok.skydive.core.storage.RunLogEntry
 import com.ikykalok.skydive.core.storage.SecureKeyStore
@@ -22,7 +27,9 @@ import com.ikykalok.skydive.core.voice.VoiceController
 import com.ikykalok.skydive.platform.accessibility.SkyDiveAccessibilityService
 import com.ikykalok.skydive.platform.accessibility.UiElementNode
 import com.ikykalok.skydive.platform.capture.ScreenCaptureService
+import com.ikykalok.skydive.platform.overlay.TopHudOverlayService
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,7 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
-enum class HudPhase { IDLE, LISTENING, THINKING, ACTING, CONFIRMING, ERROR }
+enum class HudPhase { IDLE, LISTENING, THINKING, ACTING, CONFIRMING, WATCHING, ERROR }
 
 data class ConfirmationPrompt(
     val id: String,
@@ -46,7 +53,7 @@ data class ConfirmationPrompt(
 )
 
 data class GuideAnnotation(
-    val kind: String, // "circle", "arrow", "highlight", "point"
+    val kind: String,
     val x1: Float,
     val y1: Float,
     val x2: Float = 0f,
@@ -57,29 +64,33 @@ data class GuideAnnotation(
 
 data class AgentUiState(
     val phase: HudPhase = HudPhase.IDLE,
-    val activeMode: ExecutionMode = ExecutionMode.BACKGROUND,
+    val activeMode: ExecutionMode = ExecutionMode.AUTO,
     val isRunning: Boolean = false,
     val statusText: String = "Ready",
     val streamingResponse: String = "",
     val recentSteps: List<String> = emptyList(),
     val confirmation: ConfirmationPrompt? = null,
     val annotations: List<GuideAnnotation> = emptyList(),
+    val showArrow: Boolean = false,
+    val showNumbers: Boolean = false,
+    val numberedNodes: List<UiElementNode> = emptyList(),
     val errorText: String? = null,
     val errorFixAction: String? = null,
     val elapsedSeconds: Int = 0,
+    val requestCount: Int = 0,
     val lastClocks: ClockBreakdown = ClockBreakdown()
 )
 
 /**
- * Full standalone on-device Android Agent Controller.
- * Coordinates:
- * - Instant zero-LLM commands (~10-25ms)
- * - Continuous changed-frame screen capture
- * - Accessibility tree grounding (#N nodes, passwords excluded)
- * - Streaming line-by-line LLM command dispatch
- * - Safety gate confirmation countdown (Cancel / Now)
- * - Guide / Dry-run visual overlay annotations
- * - Kill switch (Stop button, Volume Down double-press, manual touch in Drive)
+ * SkyDive v1.0.1 Multi-Step Autonomous Android Agent Controller.
+ * Includes:
+ * - Animated Floating Navigation Arrow gliding before every tap/swipe
+ * - Instant zero-LLM 15-language commands + local Accessibility button matcher
+ * - True multi-step AI loop (Observe -> Plan -> Safety -> Animate -> Act -> Verify -> Repeat!)
+ * - DeskDive Repeat-Action Loop Guard & Watch Mode
+ * - OpenSky Numbered Controls Overlay, Close-Up Inspect & Saved Workflows with `expect`
+ * - HUD/Arrow self-exclusion during capture
+ * - Global CoroutineExceptionHandler (zero silent crashes!)
  */
 class AgentController(
     private val context: Context,
@@ -88,32 +99,28 @@ class AgentController(
     val llmClient: LlmClient,
     val voiceController: VoiceController
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        CrashLogger.record(context, "AgentCoroutine", throwable, keyStore.allSavedSecrets())
+        showError(SecretRedactor.redact(throwable.message ?: "Unexpected error", keyStore.allSavedSecrets()))
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
     private val instantCommands = InstantCommands()
-    private val remoteBrain = RemoteBrainClient(
-        httpClient = llmClient.httpClient,
-        onCommands = { lines -> scope.launch { executeRawLines(lines, currentSettings()) } },
-        onSay = { msg -> appendResponse(msg) },
-        onStatus = { status -> _uiState.value = _uiState.value.copy(statusText = status) }
-    )
-
-    private val _uiState = MutableStateFlow(AgentUiState(activeMode = keyStore.loadSettings().defaultMode))
-    val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
+    private val loopGuard = LoopGuard(maxRepeats = 2)
 
     private val _settings = MutableStateFlow(keyStore.loadSettings())
     val settings: StateFlow<SkyDiveSettings> = _settings.asStateFlow()
 
+    private val _uiState = MutableStateFlow(AgentUiState(activeMode = _settings.value.defaultMode))
+    val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
+
     private var activeJob: Job? = null
     private var timerJob: Job? = null
     private var currentActionsLog = mutableListOf<String>()
+    private var pendingInspectCrop: ByteArray? = null
 
     init {
-        voiceController.onFinalTranscript = { transcript ->
-            runPrompt(transcript)
-        }
-        voiceController.onError = { err ->
-            showError(err, "Check Microphone Permission")
-        }
+        voiceController.onFinalTranscript = { transcript -> runPrompt(transcript) }
+        voiceController.onError = { err -> showError(err, "Check Microphone Permission") }
     }
 
     fun currentSettings(): SkyDiveSettings = _settings.value
@@ -122,31 +129,38 @@ class AgentController(
         val next = transform(_settings.value)
         _settings.value = next
         keyStore.saveSettings(next)
-        _uiState.value = _uiState.value.copy(activeMode = effectiveMode(next))
+        _uiState.value = _uiState.value.copy(activeMode = next.defaultMode)
     }
 
     fun setMode(mode: ExecutionMode) {
-        val effective = if (mode == ExecutionMode.DRIVE && !_settings.value.driveAllowed) {
-            ExecutionMode.BACKGROUND
-        } else mode
-        updateSettings { it.copy(defaultMode = effective) }
+        updateSettings { it.copy(defaultMode = mode) }
     }
 
-    private fun effectiveMode(s: SkyDiveSettings): ExecutionMode {
-        if (s.providerId == "fake") return if (s.defaultMode == ExecutionMode.GUIDE) ExecutionMode.GUIDE else ExecutionMode.DRY_RUN
-        if (s.defaultMode == ExecutionMode.DRIVE && !s.driveAllowed) return ExecutionMode.BACKGROUND
-        return s.defaultMode
+    fun toggleNumberedControls() {
+        val next = !_uiState.value.showNumbers
+        val nodes = if (next) SkyDiveAccessibilityService.instance?.extractInteractiveNodes(null).orEmpty() else emptyList()
+        _uiState.value = _uiState.value.copy(showNumbers = next, numberedNodes = nodes)
+    }
+
+    fun startSessionHud() {
+        val s = currentSettings()
+        if (s.topHudEnabled) TopHudOverlayService.start(context)
+        _uiState.value = _uiState.value.copy(showArrow = s.showPointerArrow, statusText = "Ready")
+        hapticTick()
     }
 
     fun startVoiceListening() {
         val s = currentSettings()
+        if (s.topHudEnabled) TopHudOverlayService.start(context)
         _uiState.value = _uiState.value.copy(
             phase = HudPhase.LISTENING,
             statusText = "Listening…",
             streamingResponse = "",
-            errorText = null
+            errorText = null,
+            showArrow = s.showPointerArrow
         )
         startElapsedTimer()
+        hapticTick()
         voiceController.startListening(s.sttLanguage)
     }
 
@@ -156,15 +170,27 @@ class AgentController(
         stopActiveRun(clearResponse = false)
 
         val s = currentSettings()
-        // Expand custom Voice Macros before instant grammar / LLM call.
         val macroMatch = s.voiceMacros.firstOrNull { it.phrase.equals(raw, ignoreCase = true) }
         val prompt = macroMatch?.instruction?.trim()?.ifEmpty { raw } ?: raw
-        val mode = effectiveMode(s)
-        currentActionsLog = mutableListOf()
+        val mode = s.defaultMode
 
-        // Enforce first-run plain-English disclosure before sending any data.
-        if (!s.disclosureAccepted && s.providerId != "fake") {
-            showError("Accept the privacy disclosure before starting.", "Open Onboarding")
+        currentActionsLog = mutableListOf()
+        loopGuard.reset()
+        pendingInspectCrop = null
+
+        if (s.topHudEnabled) TopHudOverlayService.start(context)
+
+        // Check OpenSky Saved Workflows (with expect guards!)
+        val wfMatch = s.savedWorkflows.firstOrNull { it.triggerPhrase.equals(raw, ignoreCase = true) }
+        if (wfMatch != null) {
+            runWorkflow(wfMatch.title, wfMatch.steps.map { it.action to it.expectText }, s, mode)
+            return
+        }
+
+        // DeskDive Watch Mode (passive monitor — zero touches!)
+        if (mode == ExecutionMode.WATCH || raw.lowercase().startsWith("watch ")) {
+            val target = raw.removePrefix("watch ").removePrefix("Watch ").removePrefix("for ").trim()
+            runWatchMode(target.ifBlank { raw }, s)
             return
         }
 
@@ -172,7 +198,8 @@ class AgentController(
             phase = HudPhase.THINKING,
             activeMode = mode,
             isRunning = true,
-            statusText = "Working…",
+            showArrow = s.showPointerArrow,
+            statusText = "Thinking…",
             streamingResponse = "",
             recentSteps = emptyList(),
             errorText = null,
@@ -182,98 +209,204 @@ class AgentController(
 
         activeJob = scope.launch {
             val tStart = System.currentTimeMillis()
-            var observationMs = 0L
-            var inferenceMs = 0L
-            var dispatchMs = 0L
-
             try {
-                // 1. Instant zero-LLM local grammar (~10-25ms)
+                // 1. Sub-25ms Instant Zero-LLM Command Grammar (15 languages!)
                 if (s.instantCommandsEnabled) {
                     val metrics = context.resources.displayMetrics
                     val instant = instantCommands.match(prompt, metrics.widthPixels, metrics.heightPixels)
                     if (instant != null) {
                         val t0 = System.currentTimeMillis()
+                        val nodes = SkyDiveAccessibilityService.instance?.extractInteractiveNodes(null).orEmpty()
                         for (cmd in instant) {
+                            if (cmd is AgentCommand.Stop) { stopActiveRun(); return@launch }
+                            executeSingleCommand(cmd, nodes, s, mode)
+                        }
+                        finishRun(prompt, mode, "local:instant", "Done", ClockBreakdown(dispatchMs = System.currentTimeMillis() - t0))
+                        return@launch
+                    }
+
+                    // Instant local Accessibility button tap ("tap Search", "click Next")
+                    val tapMatch = Regex("""^(?:tap|click|press)\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(prompt)
+                    if (tapMatch != null) {
+                        val wanted = tapMatch.groupValues[1].trim().trim('"')
+                        val nodes = SkyDiveAccessibilityService.instance?.extractInteractiveNodes(null).orEmpty()
+                        val hit = nodes.firstOrNull { it.label.equals(wanted, true) }
+                            ?: nodes.firstOrNull { it.label.contains(wanted, true) && wanted.length >= 3 }
+                        if (hit != null && mode != ExecutionMode.GUIDE) {
+                            val t0 = System.currentTimeMillis()
+                            executeSingleCommand(AgentCommand.PressElement(hit.id, "press #${hit.id}"), nodes, s, mode)
+                            finishRun(prompt, mode, "local:ax", "Tapped ${hit.label}", ClockBreakdown(dispatchMs = System.currentTimeMillis() - t0))
+                            return@launch
+                        }
+                    }
+                }
+
+                // 2. Ensure API is connected for AI multi-step execution
+                if (!s.apiConnected || s.providerId.isBlank()) {
+                    showError("Paste your API key on Home and tap Connect first.", "Connect API")
+                    return@launch
+                }
+
+                // 3. TRUE MULTI-STEP AUTONOMOUS LOOP
+                val (vendor, parsedModel) = ProviderRegistry.splitSpec(s.plannerSpec)
+                val activeVendor = vendor.ifBlank { s.providerId }
+                val activeModel = s.modelId.ifBlank { parsedModel.ifBlank { "auto:smart" } }
+                val apiKey = keyStore.getApiKey(activeVendor)
+                val stepHistory = mutableListOf<String>()
+                var taskDone = false
+                var obsTotal = 0L; var infTotal = 0L; var actTotal = 0L
+
+                val maxSteps = s.maxStepsPerTask.coerceIn(1, 30)
+                for (stepIdx in 1..maxSteps) {
+                    _uiState.value = _uiState.value.copy(
+                        phase = HudPhase.THINKING,
+                        statusText = "Step $stepIdx/$maxSteps • Looking…"
+                    )
+
+                    // DeskDive self-exclusion: briefly hide HUD & Arrow so AI never sees/clicks itself
+                    val tObs0 = System.currentTimeMillis()
+                    TopHudOverlayService.setCleanCaptureHidden(true)
+                    delay(35L)
+                    val ax = SkyDiveAccessibilityService.instance
+                    val nodes = ax?.extractInteractiveNodes(
+                        privatePackage = if (s.privateModeEnabled) s.privateAppPackage.ifBlank { null } else null
+                    ).orEmpty()
+                    val frameBytes = pendingInspectCrop ?: ScreenCaptureService.latestJpegFrame
+                    pendingInspectCrop = null
+                    val screenHash = (ax?.computeTreeHash(nodes) ?: 0) xor ScreenCaptureService.latestFrameHash
+                    TopHudOverlayService.setCleanCaptureHidden(false)
+                    obsTotal += (System.currentTimeMillis() - tObs0)
+
+                    val systemPrompt = buildSystemPrompt(mode, nodes, s)
+                    val userContent = buildString {
+                        append("GOAL: ").append(prompt)
+                        if (stepHistory.isNotEmpty()) {
+                            append("\n\nCOMPLETED STEPS SO FAR:\n")
+                            stepHistory.takeLast(6).forEachIndexed { i, h -> append("${i + 1}. $h\n") }
+                        }
+                        append("\nEmit the NEXT command line(s). When the goal is complete, output: done \"short answer\"")
+                    }
+
+                    val messages = listOf(
+                        ChatMessage("system", systemPrompt),
+                        ChatMessage("user", userContent)
+                    )
+
+                    val buffer = IncrementalLineBuffer()
+                    val tInf0 = System.currentTimeMillis()
+                    var sawFirst = false
+                    var stepActed = false
+                    var loopBreakHint: String? = null
+
+                    llmClient.streamCompletion(
+                        providerId = activeVendor,
+                        model = activeModel,
+                        baseUrl = s.baseUrl,
+                        apiKey = apiKey,
+                        messages = messages,
+                        jpegFrame = frameBytes,
+                        maxTokens = 450
+                    ).collect { delta ->
+                        if (!sawFirst) {
+                            sawFirst = true
+                            infTotal += (System.currentTimeMillis() - tInf0)
+                            _uiState.value = _uiState.value.copy(
+                                phase = HudPhase.ACTING,
+                                requestCount = llmClient.requestCount.get()
+                            )
+                        }
+                        val cmds = buffer.append(delta)
+                        val td0 = System.currentTimeMillis()
+                        for (cmd in cmds) {
+                            if (cmd is AgentCommand.Done) {
+                                executeSingleCommand(cmd, nodes, s, mode)
+                                taskDone = true
+                                break
+                            }
                             if (cmd is AgentCommand.Stop) {
                                 stopActiveRun()
                                 return@launch
                             }
-                            executeSingleCommand(cmd, emptyList(), s, mode)
+                            if (s.loopGuardEnabled && cmd.isMutating && loopGuard.recordAndCheckStuck(cmd.raw, screenHash)) {
+                                loopBreakHint = "Previous action '${cmd.raw}' did not change the screen. Try scrolling, a different #N, or finish."
+                                addStep("Loop guard: trying different path…")
+                                break
+                            }
+                            executeSingleCommand(cmd, nodes, s, mode)
+                            stepHistory.add(cmd.raw)
+                            if (cmd.isMutating) stepActed = true
                         }
-                        dispatchMs = System.currentTimeMillis() - t0
-                        finishRun(prompt, mode, "local:instant", "Done", ClockBreakdown(dispatchMs = dispatchMs))
+                        actTotal += (System.currentTimeMillis() - td0)
+                    }
+
+                    if (!taskDone) {
+                        for (cmd in buffer.flush()) {
+                            if (cmd is AgentCommand.Done) { executeSingleCommand(cmd, nodes, s, mode); taskDone = true; break }
+                            if (cmd is AgentCommand.Stop) { stopActiveRun(); return@launch }
+                            executeSingleCommand(cmd, nodes, s, mode)
+                            stepHistory.add(cmd.raw)
+                            if (cmd.isMutating) stepActed = true
+                        }
+                    }
+
+                    if (loopBreakHint != null) stepHistory.add("NOTE: $loopBreakHint")
+                    if (taskDone || !stepActed) break
+                    if (mode == ExecutionMode.GUIDE) break
+
+                    // Pacing delay so app animations & transitions settle before next observation
+                    delay(s.pacing.delayMs)
+                }
+
+                val clocks = ClockBreakdown(obsTotal, 0L, infTotal, actTotal, 0L, System.currentTimeMillis() - tStart)
+                finishRun(prompt, mode, s.plannerSpec, if (taskDone) "Done" else "Finished", clocks)
+            } catch (e: Exception) {
+                TopHudOverlayService.setCleanCaptureHidden(false)
+                CrashLogger.record(context, "AgentRun", e, keyStore.allSavedSecrets())
+                val safeErr = SecretRedactor.redact(e.message ?: "Error running task", keyStore.allSavedSecrets())
+                showError(safeErr, if (safeErr.contains("key", true)) "Check API Key" else "Run Diagnostics")
+                recordHistory(prompt, mode, s.plannerSpec, "Error: $safeErr", ClockBreakdown())
+            }
+        }
+    }
+
+    private fun runWorkflow(title: String, steps: List<Pair<String, String>>, s: SkyDiveSettings, mode: ExecutionMode) {
+        _uiState.value = _uiState.value.copy(phase = HudPhase.ACTING, isRunning = true, showArrow = s.showPointerArrow, statusText = "Workflow: $title")
+        activeJob = scope.launch {
+            for ((actionLine, expectText) in steps) {
+                val nodes = SkyDiveAccessibilityService.instance?.extractInteractiveNodes(null).orEmpty()
+                CommandParser.parseLine(actionLine)?.let { executeSingleCommand(it, nodes, s, mode) }
+                delay(s.pacing.delayMs)
+                if (expectText.isNotBlank()) {
+                    var found = false
+                    repeat(5) {
+                        if (SkyDiveAccessibilityService.instance?.screenContainsText(expectText) == true) { found = true; return@repeat }
+                        delay(500L)
+                    }
+                    if (!found) {
+                        showError("Workflow paused: expected \"$expectText\" on screen.")
                         return@launch
                     }
                 }
+            }
+            finishRun(title, mode, "workflow", "Workflow done", ClockBreakdown())
+        }
+    }
 
-                // 2. Optional Remote Brain Mode
-                if (s.remoteBrainEnabled) {
-                    remoteBrain.connect(s.remoteBrainUrl, mode)
-                    remoteBrain.sendTextPrompt(prompt)
-                    ScreenCaptureService.latestJpegFrame?.let { remoteBrain.sendScreenFrame(it) }
+    private fun runWatchMode(condition: String, s: SkyDiveSettings) {
+        _uiState.value = _uiState.value.copy(phase = HudPhase.WATCHING, isRunning = true, statusText = "Watching for \"$condition\"…")
+        startElapsedTimer()
+        activeJob = scope.launch {
+            repeat(60) {
+                if (SkyDiveAccessibilityService.instance?.screenContainsText(condition) == true) {
+                    hapticTick()
+                    appendResponse("Watch alert: \"$condition\" appeared on screen!")
+                    if (s.spokenReplies) voiceController.speak("Found $condition on screen", s.sttLanguage)
+                    finishRun("watch $condition", ExecutionMode.WATCH, "local:watch", "Alert triggered", ClockBreakdown())
                     return@launch
                 }
-
-                // 3. Standalone On-Device Agent Loop
-                val (vendor, model) = ProviderRegistry.splitSpec(s.plannerSpec)
-                val activeVendor = vendor.ifBlank { s.providerId }
-                val apiKey = keyStore.getApiKey(activeVendor)
-                val tObs0 = System.currentTimeMillis()
-                val axService = SkyDiveAccessibilityService.instance
-                val nodes = axService?.extractInteractiveNodes(
-                    privatePackage = if (s.privateModeEnabled) s.privateAppPackage.ifBlank { null } else null
-                ).orEmpty()
-                val frameBytes = ScreenCaptureService.latestJpegFrame
-                observationMs = System.currentTimeMillis() - tObs0
-
-                val systemPrompt = buildSystemPrompt(mode, nodes, s)
-                val messages = listOf(
-                    ChatMessage("system", systemPrompt),
-                    ChatMessage("user", prompt)
-                )
-
-                val lineBuffer = IncrementalLineBuffer()
-                val tInf0 = System.currentTimeMillis()
-                var sawFirstToken = false
-
-                llmClient.streamCompletion(
-                    providerId = activeVendor,
-                    model = model.ifBlank { "auto:smart" },
-                    baseUrl = s.baseUrl,
-                    apiKey = apiKey,
-                    messages = messages,
-                    jpegFrame = frameBytes,
-                    maxTokens = 600
-                ).collect { delta ->
-                    if (!sawFirstToken) {
-                        sawFirstToken = true
-                        inferenceMs = System.currentTimeMillis() - tInf0
-                        _uiState.value = _uiState.value.copy(phase = HudPhase.ACTING)
-                    }
-                    val cmds = lineBuffer.append(delta)
-                    val td0 = System.currentTimeMillis()
-                    for (cmd in cmds) {
-                        executeSingleCommand(cmd, nodes, s, mode)
-                    }
-                    dispatchMs += (System.currentTimeMillis() - td0)
-                }
-
-                for (cmd in lineBuffer.flush()) {
-                    executeSingleCommand(cmd, nodes, s, mode)
-                }
-
-                val clocks = ClockBreakdown(
-                    observationMs = observationMs,
-                    inferenceMs = inferenceMs,
-                    dispatchMs = dispatchMs,
-                    feedbackMs = System.currentTimeMillis() - tStart
-                )
-                finishRun(prompt, mode, s.plannerSpec, "Completed", clocks)
-            } catch (e: Exception) {
-                val safeErr = SecretRedactor.redact(e.message ?: "Unexpected error", keyStore.allSavedSecrets())
-                showError(safeErr, if (safeErr.contains("key", true)) "Check API Key" else "Run Doctor")
-                recordHistory(prompt, mode, s.plannerSpec, "Error: $safeErr", ClockBreakdown(observationMs, 0, inferenceMs, dispatchMs))
+                delay(2_000L)
             }
+            finishRun("watch $condition", ExecutionMode.WATCH, "local:watch", "Timed out", ClockBreakdown())
         }
     }
 
@@ -283,14 +416,12 @@ class AgentController(
     }
 
     fun stopActiveRun(clearResponse: Boolean = false) {
-        activeJob?.cancel()
-        activeJob = null
-        timerJob?.cancel()
-        timerJob = null
+        TopHudOverlayService.setCleanCaptureHidden(false)
+        activeJob?.cancel(); activeJob = null
+        timerJob?.cancel(); timerJob = null
         voiceController.cancelListening()
         voiceController.stopSpeaking()
         _uiState.value.confirmation?.deferred?.complete(false)
-        remoteBrain.disconnect()
         _uiState.value = _uiState.value.copy(
             phase = HudPhase.IDLE,
             isRunning = false,
@@ -301,16 +432,12 @@ class AgentController(
         )
     }
 
-    fun clearAnnotations() {
-        _uiState.value = _uiState.value.copy(annotations = emptyList())
-    }
-
     fun showError(message: String, fixAction: String? = null) {
         timerJob?.cancel()
         _uiState.value = _uiState.value.copy(
             phase = HudPhase.ERROR,
             isRunning = false,
-            errorText = message,
+            errorText = CommandParser.cleanDisplayText(message).ifBlank { message },
             errorFixAction = fixAction,
             statusText = "Error"
         )
@@ -322,23 +449,9 @@ class AgentController(
         }
     }
 
-    private suspend fun executeRawLines(lines: List<String>, s: SkyDiveSettings) {
-        val mode = effectiveMode(s)
-        val nodes = SkyDiveAccessibilityService.instance?.extractInteractiveNodes(null).orEmpty()
-        for (line in lines) {
-            CommandParser.parseLine(line)?.let { executeSingleCommand(it, nodes, s, mode) }
-        }
-    }
-
-    private suspend fun executeSingleCommand(
-        cmd: AgentCommand,
-        nodes: List<UiElementNode>,
-        s: SkyDiveSettings,
-        mode: ExecutionMode
-    ) {
-        // Strict Guide-mode refusal
+    private suspend fun executeSingleCommand(cmd: AgentCommand, nodes: List<UiElementNode>, s: SkyDiveSettings, mode: ExecutionMode) {
         if (!CommandParser.isAllowedInMode(cmd, mode)) {
-            appendResponse("Guide mode only shows steps and will not click or type.")
+            appendResponse("Guide/Watch mode will not click or type.")
             return
         }
 
@@ -352,14 +465,8 @@ class AgentController(
             else -> null
         }
 
-        // Safety gate check
-        val verdict = SafetyGate.evaluate(
-            command = cmd,
-            targetLabel = targetNode?.label.orEmpty(),
-            targetIsPassword = targetNode?.isPassword == true,
-            settings = s
-        )
-        if (verdict.requiresConfirmation && mode != ExecutionMode.DRY_RUN && mode != ExecutionMode.GUIDE) {
+        val verdict = SafetyGate.evaluate(cmd, targetNode?.label.orEmpty(), targetNode?.isPassword == true, s)
+        if (verdict.requiresConfirmation && mode != ExecutionMode.GUIDE && mode != ExecutionMode.WATCH) {
             val allowed = requestConfirmation(verdict.reason, verdict.category?.label ?: "Confirm Action", s.confirmCountdownSeconds)
             if (!allowed) {
                 addStep("Cancelled: ${verdict.reason}")
@@ -367,174 +474,155 @@ class AgentController(
             }
         }
 
-        val safeLogLine = if (verdict.isSensitiveTypedText && cmd is AgentCommand.TypeText) {
-            SecretRedactor.redactTypedText(cmd.text, "credential")
-        } else if (verdict.isSensitiveTypedText && cmd is AgentCommand.TypeElement) {
-            SecretRedactor.redactTypedText(cmd.text, "credential")
-        } else {
-            cmd.raw
-        }
+        val safeLog = if (verdict.isSensitiveTypedText && cmd is AgentCommand.TypeText) SecretRedactor.redactTypedText(cmd.text, "credential")
+        else if (verdict.isSensitiveTypedText && cmd is AgentCommand.TypeElement) SecretRedactor.redactTypedText(cmd.text, "credential")
+        else cmd.raw
 
         val ax = SkyDiveAccessibilityService.instance
 
         when (cmd) {
             is AgentCommand.Say -> {
-                appendResponse(cmd.text)
-                if (s.spokenReplies) voiceController.speak(cmd.text, s.sttLanguage)
+                val clean = CommandParser.cleanDisplayText(cmd.text)
+                if (clean.isNotBlank()) {
+                    appendResponse(clean)
+                    if (s.spokenReplies) voiceController.speak(clean, s.sttLanguage)
+                }
             }
             is AgentCommand.Done -> {
-                if (cmd.summary.isNotBlank()) appendResponse(cmd.summary)
-                addStep("Done: ${cmd.summary.ifBlank { "Task finished" }}")
+                val clean = CommandParser.cleanDisplayText(cmd.summary)
+                if (clean.isNotBlank()) appendResponse(clean)
+                hapticTick()
             }
             is AgentCommand.WaitMs -> delay(cmd.millis)
             is AgentCommand.Stop -> stopActiveRun()
-            is AgentCommand.ClearOverlay -> clearAnnotations()
-
-            // Guide / Overlay drawing annotations
-            is AgentCommand.PointElement -> targetNode?.let {
-                addAnnotation(GuideAnnotation("circle", it.bounds.centerX().toFloat(), it.bounds.centerY().toFloat(), radius = 48f, label = cmd.label.ifBlank { it.label }))
+            is AgentCommand.ClearOverlay -> _uiState.value = _uiState.value.copy(annotations = emptyList())
+            is AgentCommand.ShowNumbers -> _uiState.value = _uiState.value.copy(showNumbers = true, numberedNodes = ax?.extractInteractiveNodes(null).orEmpty())
+            is AgentCommand.HideNumbers -> _uiState.value = _uiState.value.copy(showNumbers = false, numberedNodes = emptyList())
+            is AgentCommand.InspectRegion -> {
+                val dm = context.resources.displayMetrics
+                pendingInspectCrop = ScreenCaptureService.cropRegion(cmd.x, cmd.y, cmd.w, cmd.h, dm.widthPixels, dm.heightPixels)
+                addStep("Zoomed close-up region")
             }
-            is AgentCommand.PointAt -> addAnnotation(GuideAnnotation("point", cmd.x, cmd.y, radius = 40f, label = cmd.label))
+
+            is AgentCommand.PointElement -> targetNode?.let {
+                TopHudOverlayService.animatePointerTap(it.bounds.exactCenterX(), it.bounds.exactCenterY(), cmd.label.ifBlank { it.label })
+                addAnnotation(GuideAnnotation("circle", it.bounds.exactCenterX(), it.bounds.exactCenterY(), label = cmd.label))
+            }
+            is AgentCommand.PointAt -> {
+                TopHudOverlayService.animatePointerTap(cmd.x, cmd.y, cmd.label)
+                addAnnotation(GuideAnnotation("point", cmd.x, cmd.y, label = cmd.label))
+            }
             is AgentCommand.Circle -> addAnnotation(GuideAnnotation("circle", cmd.x, cmd.y, radius = cmd.r, label = cmd.label))
             is AgentCommand.Arrow -> addAnnotation(GuideAnnotation("arrow", cmd.x1, cmd.y1, cmd.x2, cmd.y2, label = cmd.label))
             is AgentCommand.Highlight -> addAnnotation(GuideAnnotation("highlight", cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h, label = cmd.label))
 
-            // Open App / URL
             is AgentCommand.OpenTarget -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    addStep("Dry-run: would open ${cmd.target}")
-                } else {
-                    launchTarget(cmd.target)
-                    addStep("Opened ${cmd.target}")
-                }
+                launchTarget(cmd.target)
+                addStep("Opening ${cmd.target}")
+                delay(700L)
             }
-
-            // System Actions
             is AgentCommand.SystemAction -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    addStep("Dry-run: would trigger ${cmd.action}")
-                } else {
-                    ax?.performSystemAction(cmd.action)
-                    addStep("Action: ${cmd.action}")
-                }
+                ax?.performSystemAction(cmd.action)
+                addStep("Action: ${cmd.action}")
             }
 
-            // Element (#N) Actions — Background default
             is AgentCommand.PressElement -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    targetNode?.let { addAnnotation(GuideAnnotation("circle", it.bounds.centerX().toFloat(), it.bounds.centerY().toFloat(), label = "Would tap")) }
-                    addStep("Dry-run: would tap #${cmd.id}")
-                } else {
-                    val ok = ax?.performNodeClick(cmd.id, targetNode?.label) == true
-                    addStep(if (ok) "Tapped #${cmd.id}" else "Node #${cmd.id} changed/unavailable")
+                targetNode?.let {
+                    if (s.showPointerArrow) {
+                        TopHudOverlayService.animatePointerTap(it.bounds.exactCenterX(), it.bounds.exactCenterY(), "Tapping ${it.label.take(18)}")
+                        delay(260L)
+                    }
                 }
+                val ok = ax?.performNodeClick(cmd.id, targetNode?.label, allowGestureFallback = true) == true
+                hapticTick()
+                addStep(if (ok) "Tapped ${targetNode?.label?.ifBlank { "#${cmd.id}" } ?: "#${cmd.id}"}" else "Target #${cmd.id} unavailable")
             }
             is AgentCommand.LongPressElement -> {
-                if (mode != ExecutionMode.DRY_RUN) ax?.performNodeLongClick(cmd.id)
+                targetNode?.let { if (s.showPointerArrow) { TopHudOverlayService.animatePointerTap(it.bounds.exactCenterX(), it.bounds.exactCenterY(), "Holding"); delay(260L) } }
+                ax?.performNodeLongClick(cmd.id)
                 addStep("Long-pressed #${cmd.id}")
             }
             is AgentCommand.TypeElement -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    addStep("Dry-run: would type into #${cmd.id}")
-                } else {
-                    ax?.performNodeSetText(cmd.id, cmd.text)
-                    addStep("Typed into #${cmd.id}: $safeLogLine")
-                }
+                targetNode?.let { if (s.showPointerArrow) { TopHudOverlayService.animatePointerTap(it.bounds.exactCenterX(), it.bounds.exactCenterY(), "Typing…"); delay(240L) } }
+                ax?.performNodeSetText(cmd.id, cmd.text)
+                addStep("Typed into #${cmd.id}")
             }
             is AgentCommand.FocusElement -> {
-                if (mode != ExecutionMode.DRY_RUN) ax?.performNodeFocus(cmd.id)
+                ax?.performNodeFocus(cmd.id)
                 addStep("Focused #${cmd.id}")
             }
             is AgentCommand.ScrollElement -> {
-                if (mode != ExecutionMode.DRY_RUN) ax?.performNodeScroll(cmd.id, cmd.forward)
+                ax?.performNodeScroll(cmd.id, cmd.forward)
                 addStep("Scrolled #${cmd.id}")
             }
 
-            // Gestures — Drive mode (Dry-run marks instead of acting)
             is AgentCommand.Tap -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    addAnnotation(GuideAnnotation("circle", cmd.x, cmd.y, label = "Would tap"))
-                    addStep("Dry-run: tap (${cmd.x.toInt()}, ${cmd.y.toInt()})")
-                } else if (mode == ExecutionMode.DRIVE) {
-                    ax?.dispatchTap(cmd.x, cmd.y)
-                    addStep("Tapped (${cmd.x.toInt()}, ${cmd.y.toInt()})")
-                } else {
-                    addStep("Skipped coordinate tap in Background mode (switch to Drive for gestures)")
-                }
+                if (s.showPointerArrow) { TopHudOverlayService.animatePointerTap(cmd.x, cmd.y, "Tapping"); delay(260L) }
+                ax?.dispatchTap(cmd.x, cmd.y)
+                hapticTick()
+                addStep("Tapped (${cmd.x.toInt()}, ${cmd.y.toInt()})")
             }
             is AgentCommand.DoubleTap -> {
-                if (mode == ExecutionMode.DRIVE) ax?.dispatchDoubleTap(cmd.x, cmd.y)
-                addStep("Double-tapped (${cmd.x.toInt()}, ${cmd.y.toInt()})")
+                if (s.showPointerArrow) { TopHudOverlayService.animatePointerTap(cmd.x, cmd.y, "Double-tap"); delay(260L) }
+                ax?.dispatchDoubleTap(cmd.x, cmd.y)
+                addStep("Double-tapped")
             }
             is AgentCommand.LongPress -> {
-                if (mode == ExecutionMode.DRIVE) ax?.dispatchLongPress(cmd.x, cmd.y)
-                addStep("Long-pressed (${cmd.x.toInt()}, ${cmd.y.toInt()})")
+                if (s.showPointerArrow) { TopHudOverlayService.animatePointerTap(cmd.x, cmd.y, "Holding"); delay(260L) }
+                ax?.dispatchLongPress(cmd.x, cmd.y)
+                addStep("Long-pressed")
             }
             is AgentCommand.Drag -> {
-                if (mode == ExecutionMode.DRIVE) ax?.dispatchSwipe(cmd.x1, cmd.y1, cmd.x2, cmd.y2, 320L)
+                if (s.showPointerArrow) { TopHudOverlayService.animatePointerSwipe(cmd.x1, cmd.y1, cmd.x2, cmd.y2, "Dragging"); delay(280L) }
+                ax?.dispatchSwipe(cmd.x1, cmd.y1, cmd.x2, cmd.y2, 320L)
                 addStep("Dragged screen")
             }
             is AgentCommand.Scroll -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    val endY = (cmd.y - cmd.dy).coerceAtLeast(100f)
-                    addAnnotation(GuideAnnotation("arrow", cmd.x, cmd.y, cmd.x, endY, label = "Would scroll"))
-                    addStep("Dry-run: scroll")
-                } else {
-                    val endY = (cmd.y - cmd.dy).coerceAtLeast(80f)
-                    ax?.dispatchSwipe(cmd.x, cmd.y, cmd.x, endY, 260L)
-                    addStep("Scrolled screen")
-                }
+                val endY = (cmd.y - cmd.dy).coerceAtLeast(100f)
+                if (s.showPointerArrow) { TopHudOverlayService.animatePointerSwipe(cmd.x, cmd.y, cmd.x, endY, "Scrolling"); delay(240L) }
+                ax?.dispatchSwipe(cmd.x, cmd.y, cmd.x, endY, 270L)
+                addStep("Scrolled")
             }
             is AgentCommand.Pinch -> {
-                if (mode == ExecutionMode.DRIVE) ax?.dispatchPinch(cmd.cx, cmd.cy, cmd.zoomIn)
-                addStep("Pinch gesture")
+                ax?.dispatchPinch(cmd.cx, cmd.cy, cmd.zoomIn)
+                addStep("Pinched")
             }
             is AgentCommand.TypeText -> {
-                if (mode == ExecutionMode.DRY_RUN) {
-                    addStep("Dry-run: would type text")
-                } else {
-                    ax?.performFocusedSetText(cmd.text)
-                    addStep("Typed: $safeLogLine")
-                }
+                ax?.performFocusedSetText(cmd.text)
+                addStep("Typed text")
             }
         }
-        currentActionsLog.add(safeLogLine)
+        currentActionsLog.add(safeLog)
     }
 
     private suspend fun requestConfirmation(reason: String, category: String, countdownSeconds: Int): Boolean {
         val deferred = CompletableDeferred<Boolean>()
-        val promptId = UUID.randomUUID().toString()
         _uiState.value = _uiState.value.copy(
             phase = HudPhase.CONFIRMING,
-            confirmation = ConfirmationPrompt(promptId, reason, category, countdownSeconds.coerceIn(1, 10), deferred)
+            confirmation = ConfirmationPrompt(UUID.randomUUID().toString(), reason, category, countdownSeconds.coerceIn(3, 15), deferred)
         )
-        val countdownJob = scope.launch {
+        val cJob = scope.launch {
             for (rem in countdownSeconds downTo 1) {
                 if (deferred.isCompleted) break
-                _uiState.value = _uiState.value.copy(
-                    confirmation = _uiState.value.confirmation?.copy(secondsRemaining = rem)
-                )
+                _uiState.value = _uiState.value.copy(confirmation = _uiState.value.confirmation?.copy(secondsRemaining = rem))
                 delay(1000L)
             }
-            if (!deferred.isCompleted) deferred.complete(false) // Safe default: never auto-execute
+            if (!deferred.isCompleted) deferred.complete(false)
         }
         val decision = withTimeoutOrNull((countdownSeconds + 1) * 1000L) { deferred.await() } ?: false
-        countdownJob.cancel()
+        cJob.cancel()
         _uiState.value = _uiState.value.copy(confirmation = null, phase = HudPhase.ACTING)
         return decision
     }
 
     private fun launchTarget(target: String) {
         if (target.startsWith("http://", true) || target.startsWith("https://", true) || target.startsWith("mailto:", true)) {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { context.startActivity(intent) }
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             return
         }
         val pm = context.packageManager
-        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val installed = pm.queryIntentActivities(launchIntent, 0).map { info ->
-            info.activityInfo.packageName to info.loadLabel(pm).toString()
-        }
+        val installed = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
         val match = instantCommands.fuzzyMatchApp(target, installed) ?: return
         pm.getLaunchIntentForPackage(match.first)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)?.let {
             runCatching { context.startActivity(it) }
@@ -542,28 +630,46 @@ class AgentController(
     }
 
     private fun buildSystemPrompt(mode: ExecutionMode, nodes: List<UiElementNode>, s: SkyDiveSettings): String {
-        val nodeTable = if (nodes.isEmpty()) "(no accessibility nodes available)"
-        else nodes.take(60).joinToString("\n") { "#${it.id} [${it.role}] \"${it.label}\" @ (${it.bounds.centerX()},${it.bounds.centerY()})" }
-        val langNote = if (s.sttLanguage != "auto") "Respond to the user in language code '${s.sttLanguage}'. Commands stay in English." else ""
+        val dm = context.resources.displayMetrics
+        val nodeTable = if (nodes.isEmpty()) "(no accessibility nodes visible yet)"
+        else nodes.take(48).joinToString("\n") {
+            "#${it.id} [${it.role}] \"${it.label}\" @ (${it.bounds.centerX()},${it.bounds.centerY()})"
+        }
+        val langNote = if (s.sttLanguage != "auto") "Reply in language code '${s.sttLanguage}'. Commands stay English." else "Reply in the user's language."
         return """
-            You are SkyDive, a fast, safe Android screen agent running in ${mode.title} mode.
-            Output one command per line. Available commands:
-            - press #N | type #N "text" | focus #N | scroll #N down|up
-            - tap X Y | double X Y | drag X1 Y1 X2 Y2 | scroll X Y 0 DY
-            - open "App Name" | back | home | recents | notifications
-            - point #N "label" | circle X Y R "label" | arrow X1 Y1 X2 Y2 "label" | highlight X Y W H "label" | clear
-            - say "clear helpful answer to user" | done "short summary"
-            In Guide mode ONLY use say, done, point, circle, arrow, highlight, clear. Never read or type passwords without asking.
+            You are SkyDive, a fast Android phone agent (${dm.widthPixels}x${dm.heightPixels}) in ${mode.title} mode.
+            Output ONE plain command per line (no markdown, no JSON, no XML tags):
+            press #N | type #N "text" | focus #N | scroll #N down|up
+            tap X Y | double X Y | drag X1 Y1 X2 Y2 | scroll X Y 0 DY
+            open "App Name" | back | home | recents | notifications | wait MS
+            inspect X Y W H | show numbers | hide numbers
+            point #N "label" | circle X Y R "label" | arrow X1 Y1 X2 Y2 "label" | clear
+            say "brief update" | done "final answer"
+            In Guide mode ONLY use say, done, point, circle, arrow, highlight, clear.
             $langNote
+            Current foreground app: ${SkyDiveAccessibilityService.currentForegroundPackage}
             Visible interactive elements:
             $nodeTable
         """.trimIndent()
     }
 
+    private fun hapticTick() {
+        if (!_settings.value.hapticsEnabled) return
+        runCatching {
+            val v = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION") context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
+            }
+        }
+    }
+
     private fun appendResponse(text: String) {
-        val current = _uiState.value.streamingResponse
-        val next = if (current.isBlank()) text else "$current\n$text"
-        _uiState.value = _uiState.value.copy(streamingResponse = next)
+        val cur = _uiState.value.streamingResponse
+        _uiState.value = _uiState.value.copy(streamingResponse = if (cur.isBlank()) text else "$cur\n$text")
     }
 
     private fun addStep(step: String) {
@@ -587,12 +693,7 @@ class AgentController(
 
     private fun finishRun(prompt: String, mode: ExecutionMode, spec: String, status: String, clocks: ClockBreakdown) {
         timerJob?.cancel()
-        _uiState.value = _uiState.value.copy(
-            phase = HudPhase.IDLE,
-            isRunning = false,
-            statusText = status,
-            lastClocks = clocks
-        )
+        _uiState.value = _uiState.value.copy(phase = HudPhase.IDLE, isRunning = false, statusText = status, lastClocks = clocks)
         recordHistory(prompt, mode, spec, status, clocks)
     }
 

@@ -8,8 +8,8 @@ enum class RiskCategory(val label: String, val mandatory: Boolean) {
     CREDENTIAL("Password / OTP / Login", mandatory = true),
     SIGNATURE("Signature / Legal Consent", mandatory = true),
     SEND_MESSAGE("Send Message / Email", mandatory = false),
-    DELETE("Delete Item / Data", mandatory = false),
-    SYSTEM_CRITICAL("Uninstall / Force-Stop / Critical Setting", mandatory = false)
+    DELETE("Delete / Discard Item", mandatory = false),
+    SYSTEM_CRITICAL("Uninstall / Force-Stop / Reset", mandatory = false)
 }
 
 data class SafetyVerdict(
@@ -20,11 +20,8 @@ data class SafetyVerdict(
 )
 
 /**
- * Safety Gate enforcing exact SECURITY.md guarantees:
- * - Logins, credentials, OTPs, signatures, and payments ALWAYS ask even when
- *   optional confirmations are toggled off in Settings.
- * - Detects major password manager apps for frame blackout.
- * - Marks typed sensitive values so logs/history never store them.
+ * Out-of-model Safety Gate combining Freefall + OpenSky's 15-language danger-button list.
+ * Payments, purchases, logins, OTPs & signatures ALWAYS ask — even if optional toggles are off!
  */
 object SafetyGate {
 
@@ -41,16 +38,34 @@ object SafetyGate {
         "com.google.android.gms.auth.api.credentials"
     )
 
-    private val paymentWords = Regex("""\b(pay|payment|upi|gpay|phonepe|paytm|checkout|buy\s+now|place\s+order|purchase|transfer|send\s+money|bank|card\s+number|cvv|billing|bhim|razorpay|stripe)\b""", RegexOption.IGNORE_CASE)
-    private val credentialWords = Regex("""\b(password|passwd|otp|pin|passcode|login|sign\s+in|authenticate|verification\s+code|secret\s+key|2fa|biometric|bhej\s+otp)\b""", RegexOption.IGNORE_CASE)
-    private val signatureWords = Regex("""\b(signature|sign\s+document|e-sign|authorize|legal\s+agreement|i\s+agree)\b""", RegexOption.IGNORE_CASE)
-    private val sendWords = Regex("""\b(send|submit|post|publish|reply\s+all|whatsapp|sms|tweet|email|bhejo|send\s+message)\b""", RegexOption.IGNORE_CASE)
-    private val deleteWords = Regex("""\b(delete|remove|erase|trash|clear\s+all|format|wipe|destroy|hatao|mita\s+do)\b""", RegexOption.IGNORE_CASE)
-    private val criticalSystemWords = Regex("""\b(uninstall|force\s+stop|factory\s+reset|disable\s+security|revoke|permissions|bootloader|developer\s+options)\b""", RegexOption.IGNORE_CASE)
+    private val paymentRegex = Regex(
+        """\b(?:pay|payment|upi|gpay|phonepe|paytm|checkout|buy(?:\s+now)?|place\s+(?:your\s+)?order|confirm\s+payment|purchase|transfer|send\s+money|bank|card\s+number|cvv|billing|bhim|razorpay|stripe|pagar|comprar|payer|acheter|bezahlen|kaufen|jetzt\s+bestellen|оплатить|купить|zapłać|kup)\b|भुगतान|खरीदें|पेमेंट|付款|支付|購入|결제|الدفع""",
+        RegexOption.IGNORE_CASE
+    )
+    private val credentialRegex = Regex(
+        """\b(?:password|passwd|otp|pin|passcode|login|sign\s+in|authenticate|verification\s+code|secret\s+key|2fa|biometric|mot\s+de\s+passe|contraseña)\b|पासवर्ड|ओटीपी|كلمة\s+المرور|密码|パスワード|비밀번호""",
+        RegexOption.IGNORE_CASE
+    )
+    private val signatureRegex = Regex(
+        """\b(?:signature|sign\s+document|e-sign|authorize|legal\s+agreement|i\s+agree)\b|हस्ताक्षर""",
+        RegexOption.IGNORE_CASE
+    )
+    private val sendRegex = Regex(
+        """\b(?:send|submit|post|publish|reply\s+all|whatsapp|sms|tweet|email|bhejo|enviar|envoyer|senden|inviar|отправить)\b|भेजें|भेजो|发送|送信|보내기|إرسال""",
+        RegexOption.IGNORE_CASE
+    )
+    private val deleteRegex = Regex(
+        """\b(?:delete|remove|erase|trash|discard|don['’]?t\s+save|clear\s+all|format|wipe|destroy|hatao|mita\s+do|eliminar|borrar|supprimer|löschen|não\s+salvar|удалить|usuń)\b|हटाएं|मिटाएं|डिलीट|删除|削除|삭제|حذف""",
+        RegexOption.IGNORE_CASE
+    )
+    private val criticalSystemRegex = Regex(
+        """\b(?:uninstall|force\s+stop|factory\s+reset|disable\s+security|revoke|bootloader)\b|अनइंस्टॉल""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun isPasswordManager(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
-        return passwordManagerPackages.any { packageName.equals(it, ignoreCase = true) || packageName.startsWith(it, ignoreCase = true) }
+        return passwordManagerPackages.any { packageName.equals(it, true) || packageName.startsWith(it, true) }
     }
 
     fun evaluate(
@@ -59,74 +74,42 @@ object SafetyGate {
         targetIsPassword: Boolean,
         settings: SkyDiveSettings
     ): SafetyVerdict {
-        if (!command.isMutating) {
-            return SafetyVerdict(requiresConfirmation = false)
-        }
+        if (!command.isMutating) return SafetyVerdict(false)
 
-        val combinedText = buildString {
+        val combined = buildString {
             append(targetLabel)
-            append(" ")
+            append(' ')
             append(command.raw)
-            if (command is AgentCommand.TypeElement) append(" ").append(command.text)
-            if (command is AgentCommand.TypeText) append(" ").append(command.text)
+            if (command is AgentCommand.TypeElement) append(' ').append(command.text)
+            if (command is AgentCommand.TypeText) append(' ').append(command.text)
         }
 
-        // Mandatory confirmations — ALWAYS ask regardless of Settings toggles!
-        if (targetIsPassword || credentialWords.containsMatchIn(targetLabel) ||
-            (command is AgentCommand.TypeText && credentialWords.containsMatchIn(combinedText))
+        // MANDATORY confirmations — ALWAYS ask regardless of Settings toggles!
+        if (targetIsPassword || credentialRegex.containsMatchIn(targetLabel) ||
+            (command is AgentCommand.TypeText && credentialRegex.containsMatchIn(combined))
         ) {
-            return SafetyVerdict(
-                requiresConfirmation = true,
-                category = RiskCategory.CREDENTIAL,
-                reason = "About to enter a login, password, or OTP.",
-                isSensitiveTypedText = true
-            )
+            return SafetyVerdict(true, RiskCategory.CREDENTIAL, "About to enter a login, password, or OTP.", isSensitiveTypedText = true)
         }
-
-        if (paymentWords.containsMatchIn(targetLabel) ||
-            (command is AgentCommand.PressElement && paymentWords.containsMatchIn(combinedText))
+        if (paymentRegex.containsMatchIn(targetLabel) ||
+            (command is AgentCommand.PressElement && paymentRegex.containsMatchIn(combined))
         ) {
-            return SafetyVerdict(
-                requiresConfirmation = true,
-                category = RiskCategory.PAYMENT,
-                reason = "About to confirm a payment, checkout, or transfer.",
-                isSensitiveTypedText = true
-            )
+            return SafetyVerdict(true, RiskCategory.PAYMENT, "About to confirm a payment, order, or transfer.", isSensitiveTypedText = true)
+        }
+        if (signatureRegex.containsMatchIn(targetLabel)) {
+            return SafetyVerdict(true, RiskCategory.SIGNATURE, "About to apply a signature or legal consent.")
         }
 
-        if (signatureWords.containsMatchIn(targetLabel)) {
-            return SafetyVerdict(
-                requiresConfirmation = true,
-                category = RiskCategory.SIGNATURE,
-                reason = "About to apply a signature or legal agreement."
-            )
+        // Optional confirmations
+        if (settings.confirmSend && sendRegex.containsMatchIn(targetLabel)) {
+            return SafetyVerdict(true, RiskCategory.SEND_MESSAGE, "About to send a message, email, or post.")
+        }
+        if (settings.confirmDelete && deleteRegex.containsMatchIn(targetLabel)) {
+            return SafetyVerdict(true, RiskCategory.DELETE, "About to delete, discard, or clear data.")
+        }
+        if (settings.confirmCloseOrUninstall && criticalSystemRegex.containsMatchIn(targetLabel)) {
+            return SafetyVerdict(true, RiskCategory.SYSTEM_CRITICAL, "About to uninstall an app or reset a system setting.")
         }
 
-        // Optional confirmations (enabled by default in Settings)
-        if (settings.confirmSend && sendWords.containsMatchIn(targetLabel)) {
-            return SafetyVerdict(
-                requiresConfirmation = true,
-                category = RiskCategory.SEND_MESSAGE,
-                reason = "About to send a message, post, or email."
-            )
-        }
-
-        if (settings.confirmDelete && deleteWords.containsMatchIn(targetLabel)) {
-            return SafetyVerdict(
-                requiresConfirmation = true,
-                category = RiskCategory.DELETE,
-                reason = "About to delete or clear data."
-            )
-        }
-
-        if (settings.confirmCloseOrUninstall && criticalSystemWords.containsMatchIn(targetLabel)) {
-            return SafetyVerdict(
-                requiresConfirmation = true,
-                category = RiskCategory.SYSTEM_CRITICAL,
-                reason = "About to uninstall an app or change a critical setting."
-            )
-        }
-
-        return SafetyVerdict(requiresConfirmation = false)
+        return SafetyVerdict(false)
     }
 }

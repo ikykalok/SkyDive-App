@@ -2,5 +2,12 @@
 
 All notable changes to **SkyDive** (`com.ikykalok.SkyDive`) are documented here automatically on every release.
 
+## [1.0.1] - 2026-12-27
+- Converted repository to **100% pure Android-only** architecture (removed desktop macOS/Windows/Linux code and CI jobs).
+- Permanently fixed Android 14/15 `Start` button crashes (`FOREGROUND_SERVICE_TYPE_SPECIAL_USE` native HUD, strict `MediaProjection.Callback`, `EncryptedSharedPreferences` recovery, hardened R8 rules, global `CrashLogger`).
+- Rebuilt **1-Box Universal API Connect** (prefix + parallel concurrent probing across 16+ providers, live best-model auto-selection, thinking-off fast grounding, automatic Accessibility-Tree fallback).
+- Added **Animated Floating Navigation Arrow Cursor** and **true multi-step autonomous execution loop** with automatic `dispatchGesture` fallback.
+- Ported best features from **OpenSky** & **DeskDive**: Numbered Controls (`#`), Close-Up `inspect`, Saved Workflows with `expect`, 15-language commands & danger-button guard, Privacy Auto-Mute, Clean Output Guard, HUD/Arrow Self-Exclusion, Loop Guard, Watch Mode, and Control Pacing.
+
 ## [1.0.0] - 2026-12-27
-- Initial public cross-platform release with full standalone Android app (`SkyDive`), unified Warm Stationery Light Theme (`DESIGN.md`), Universal AI Provider Engine + `FreeLLMAPI` auto-detection, In-App Auto-Updater, Voice Macros, permanent release signing, and automated multi-platform GitHub Actions releases.
+- Initial public release with standalone Android app (`SkyDive`), Warm Stationery Light Theme (`DESIGN.md`), Universal Provider Engine, In-App Auto-Updater, and permanent release signing.

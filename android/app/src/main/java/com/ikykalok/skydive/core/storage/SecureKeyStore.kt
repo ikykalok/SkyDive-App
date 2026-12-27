@@ -7,74 +7,108 @@ import androidx.security.crypto.MasterKey
 import com.ikykalok.skydive.core.config.SkyDiveSettings
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Stores API keys strictly in Android Keystore via EncryptedSharedPreferences.
- * API keys are NEVER written to plain prefs, logs, SQLite, or run history.
+ * Crash-proof Keystore-backed API key & settings storage.
+ * Safely recovers from AEADBadTagException / KeyStoreException after device
+ * backup/restore instead of crashing at app launch.
  */
-class SecureKeyStore(context: Context) {
+class SecureKeyStore(private val context: Context) {
 
     private val json = Json {
         ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
         encodeDefaults = true
     }
 
-    private val secretPrefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            "skydive_secure_keys",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+    private val memoryFallback = ConcurrentHashMap<String, String>()
+
+    private val secretPrefs: SharedPreferences? by lazy {
+        createEncryptedPrefsSafely(recover = true)
     }
 
     private val settingsPrefs: SharedPreferences by lazy {
         context.getSharedPreferences("skydive_settings", Context.MODE_PRIVATE)
     }
 
+    private fun createEncryptedPrefsSafely(recover: Boolean): SharedPreferences? {
+        return try {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                "skydive_secure_keys",
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        } catch (e: Exception) {
+            CrashLogger.record(context, "KeyStoreInit", e)
+            if (recover) {
+                runCatching { context.deleteSharedPreferences("skydive_secure_keys") }
+                createEncryptedPrefsSafely(recover = false)
+            } else {
+                null
+            }
+        }
+    }
+
     fun saveApiKey(providerId: String, apiKey: String) {
         val cleaned = apiKey.trim()
+        val k = keyName(providerId)
+        val prefs = secretPrefs
         if (cleaned.isEmpty()) {
-            secretPrefs.edit().remove(keyName(providerId)).apply()
+            memoryFallback.remove(k)
+            runCatching { prefs?.edit()?.remove(k)?.apply() }
         } else {
-            secretPrefs.edit().putString(keyName(providerId), cleaned).apply()
+            memoryFallback[k] = cleaned
+            runCatching { prefs?.edit()?.putString(k, cleaned)?.apply() }
         }
     }
 
     fun getApiKey(providerId: String): String? {
-        val value = secretPrefs.getString(keyName(providerId), null)?.trim()
-        return value?.takeIf { it.isNotEmpty() }
+        val k = keyName(providerId)
+        val fromPrefs = runCatching { secretPrefs?.getString(k, null)?.trim() }.getOrNull()
+        return fromPrefs?.takeIf { it.isNotEmpty() } ?: memoryFallback[k]?.takeIf { it.isNotEmpty() }
     }
 
     fun hasApiKey(providerId: String): Boolean = getApiKey(providerId) != null
 
     fun deleteApiKey(providerId: String) {
-        secretPrefs.edit().remove(keyName(providerId)).apply()
+        val k = keyName(providerId)
+        memoryFallback.remove(k)
+        runCatching { secretPrefs?.edit()?.remove(k)?.apply() }
     }
 
-    fun allSavedSecrets(): List<String> =
-        secretPrefs.all.values.filterIsInstance<String>().filter { it.isNotBlank() }
+    fun allSavedSecrets(): List<String> {
+        val out = linkedSetOf<String>()
+        out.addAll(memoryFallback.values)
+        runCatching {
+            secretPrefs?.all?.values?.filterIsInstance<String>()?.forEach { if (it.isNotBlank()) out.add(it) }
+        }
+        return out.toList()
+    }
 
     fun loadSettings(): SkyDiveSettings {
-        val raw = settingsPrefs.getString("settings_json", null) ?: return SkyDiveSettings()
+        val raw = runCatching { settingsPrefs.getString("settings_json", null) }.getOrNull()
+            ?: return SkyDiveSettings()
         return runCatching { json.decodeFromString<SkyDiveSettings>(raw) }
-            .getOrDefault(SkyDiveSettings())
+            .getOrElse { SkyDiveSettings() }
     }
 
     fun saveSettings(settings: SkyDiveSettings) {
-        settingsPrefs.edit()
-            .putString("settings_json", json.encodeToString(settings))
-            .apply()
+        runCatching {
+            settingsPrefs.edit()
+                .putString("settings_json", json.encodeToString(settings))
+                .apply()
+        }
     }
 
-    /** Key-free JSON export (strictly excludes all API keys). */
     fun exportSettingsJson(): String = json.encodeToString(loadSettings())
 
-    /** Imports key-free settings JSON cleanly. */
     fun importSettingsJson(rawJson: String): Result<SkyDiveSettings> = runCatching {
         val parsed = json.decodeFromString<SkyDiveSettings>(rawJson)
         saveSettings(parsed)

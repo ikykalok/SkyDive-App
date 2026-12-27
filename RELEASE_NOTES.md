@@ -1,39 +1,31 @@
-# SkyDive v1.0.0
+# SkyDive v1.0.1
 
 **Release Date:** 2026-12-27  
-**Tag:** `v1.0.0`
+**Tag:** `v1.0.1`  
+**Package:** `com.ikykalok.SkyDive` (Android-Only Release — installs directly over `v1.0.0`, no uninstall!)
 
 ## ✨ Highlights
-- First official cross-platform release of **SkyDive** (`com.ikykalok.SkyDive`), featuring a full standalone Android app alongside macOS, Windows, and Linux clients.
-- Unified **Warm Stationery Light Theme** (`DESIGN.md`) across every screen, card, button, and overlay — calm, high-contrast (WCAG 2.1 AA), and clutter-free.
-- **Universal AI Provider Engine** with 1-field Smart Auto-Detection and first-class **`FreeLLMAPI`** support (`auto`, `auto:fast`, `auto:smart`, `auto:reliable`, `auto:balanced`, `auto:cheap`, with `fusion` permanently excluded).
+- **100% Pure Android Architecture:** Removed all desktop (macOS, Windows, Linux) code and CI jobs so the repository and build pipeline are laser-focused, clean, and fast.
+- **Zero-Crash `Start` Flow (Android 8–15):** Permanently fixed `MediaProjection`, Foreground Service, Overlay, and Keystore/R8 crash vectors.
+- **1-Box Universal API Connect:** Paste **ANY** API key (Google Gemini, NVIDIA, Anthropic, OpenAI, DeepSeek, xAI, OpenRouter, Groq, Mistral, Together, Moonshot, Qwen, Cohere, Cerebras, Fireworks, SambaNova, DeepInfra, SiliconFlow, Zhipu, Hugging Face, etc.) and tap **`Connect`** — zero Base URL clutter!
+- **Animated Floating Navigation Arrow + Real Multi-Step Autonomous Loop:** Watch the Deep Forest Teal arrow glide smoothly across your phone, tap/type/scroll step-by-step, and complete multi-step voice tasks end-to-end.
 
-## 🚀 New Features
-- **Standalone Android App (`SkyDive` / `com.ikykalok.SkyDive`):** Full 4-mode execution (`Background`, `Dry-run`, `Drive`, `Guide`), `MediaProjection` changed-frame capture, `#N` accessibility node grounding, voice input (Android on-device + Cloud STT + multi-language including Hindi/Hinglish), Quick Settings Tile, and optional Remote Brain WebSocket mode.
-- **Top Floating Dynamic Status & Text-Response HUD:** Live listening waveform (`#034F46`), streaming text responses directly over any app, inline `Cancel`/`Now` safety confirmation pill, click-through Guide drawings, and instant Stop button.
-- **Built-In In-App Auto-Updater:** Checks GitHub Releases, verifies SHA-256 against `SHA256SUMS.txt`, and installs updates **in-place with no uninstall required**.
-- **Voice Macros & Custom Routines:** Save custom 1-phrase shortcuts mapped to multi-step instructions or instant commands.
-- **1-Tap History Replay & Latency Pill:** Replay recent voice/text commands right from the Home dashboard with millisecond timing feedback.
-- **2-Step Beginner Onboarding & 9-Section Settings:** Paste any API key → auto-detect & test → grant permissions → Start.
+## 🐛 Critical Fixes (v1.0.0 → v1.0.1)
+- **Fixed `Start` button crash (Android 14/15):** Separated `TopHudOverlayService` into `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` (100% native Android Views — zero Compose-in-Service crashes!) and enforced strict `RESULT_OK` + `startForeground(MEDIA_PROJECTION)` + `MediaProjection.Callback` ordering in `ScreenCaptureService`.
+- **Fixed Keystore & R8 release crashes:** Added `EncryptedSharedPreferences` recovery (`AEADBadTagException` / `KeyStoreException`), bulletproof Kotlinx Serialization / Tink / OkHttp ProGuard rules, and a global scrubbed `CrashLogger` (`filesDir/last_crash.txt` viewer in Settings).
+- **Fixed non-executing tasks:** Replaced single-shot LLM call with a true multi-step autonomous loop (`Observe → Plan → Safety → Animate Arrow → Act → Verify → Repeat`), plus automatic `dispatchGesture` fallback when apps (YouTube, Chrome, WhatsApp, WebViews) ignore `ACTION_CLICK`.
+- **Fixed broken/cluttered API setup:** Added parallel concurrent multi-provider probing for ambiguous `sk-*` keys, live `/models` best-model picker, real completion ping, thinking-off fast grounding, and automatic text-only Accessibility fallback on HTTP 400 image rejection.
 
-## ⚡ Performance & Speed Improvements
-- **Shared HTTP/2 Connection Pool + Background Pre-Warming** for ultra-low time-to-first-token.
-- **Sub-25ms Instant Local Command Grammar** (`scroll`, `back`, `home`, `open <app>`, `tap`, `type`, `again`, Hindi/Hinglish commands) with zero LLM round-trip.
-- **Changed-Frame Grid Diffing & Screen-Off Battery Guard** so unchanged or screen-off frames are never encoded or uploaded.
-- **Thread-Safe `O(1)` Accessibility Node Map** and line-by-line streaming command dispatch.
-- **R8 Minification & Resource Shrinking** enabled with hardened ProGuard rules for a fast, compact release APK.
+## 🚀 Features Ported from `OpenSky` & `DeskDive`
+- **Numbered Screen Controls Overlay (`OpenSky`):** Say `"show numbers"` (or tap `#` on HUD) → `"tap 4"` to target unlabeled buttons accurately.
+- **Close-Up Inspection (`OpenSky`):** `inspect X Y W H` high-res crop before small taps.
+- **Saved Multi-Step Workflows with `expect` Guards (`OpenSky`):** Verify screen text between routine steps.
+- **15-Language Instant Commands & Danger-Button Safety Gate (`OpenSky`):** Recognizes payments, orders, `"Don't Save"`, deletes, sends, and stops across 15+ languages.
+- **Privacy Auto-Mute in Settings & Clean Output Guard (`OpenSky`):** Auto-pauses mic in Settings and strips `<think>` / `</tool_call>` / raw JSON from the HUD.
+- **HUD & Arrow Capture Self-Exclusion (`DeskDive`):** Hides overlay during screen capture so the AI never clicks its own arrow.
+- **Repeat-Action Loop Guard (`DeskDive`):** Detects stuck loops on unchanged screens and breaks out cleanly.
+- **Watch Mode & Control Pacing (`DeskDive`):** Passively monitors screen conditions (`Fast 350ms` / `Balanced 600ms` / `Careful 900ms`) and alerts when ready.
 
-## 🛠️ Fixes & Platform Stability
-- Fixed Android 14/15 (`targetSdk 35`) foreground service typing, `RECEIVER_NOT_EXPORTED` receiver registration, and `FileProvider` APK installer flow.
-- Guaranteed strict password redaction (`isPassword == true` fields never read; major password managers blacked out before JPEG encoding).
-- Added strict RFC1918 LAN HTTP policy (`SkyDiveNetworkPolicy`): allows local `FreeLLMAPI` / Ollama LAN IPs while hard-blocking cleartext HTTP to public hosts.
-
-## 🔒 Security & Seamless Updates
-- Signed with **SkyDive's permanent release keystore** stored strictly in encrypted GitHub Actions Secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`).
-- Every future APK ships with a strictly increasing `versionCode` and the **exact same signing certificate** — install updates straight over your existing app without ever uninstalling!
-- Zero API keys, passwords, or typed sensitive credentials are ever written to logs or Git history.
-
-## 📦 Downloads & Checksums
-- **Android APK:** `SkyDive-v1.0.0.apk` (permanent signed release, API 26+)
-- **macOS / Windows / Linux:** Attached automatically when platform build jobs succeed
-- **Checksums:** `SHA256SUMS.txt` (verify with `sha256sum -c SHA256SUMS.txt`)
+## 🔒 Signing & Seamless Update Guarantee
+- Signed with the **exact same permanent release keystore** (`SHA-256: eec48dc429c0e356ca28e11d4f13d3b0e0a85589691da768cc5239b3f614fe15`).
+- Strictly higher `versionCode` than `v1.0.0` (`1000005`) — installs straight over `v1.0.0` with **zero uninstalling**!

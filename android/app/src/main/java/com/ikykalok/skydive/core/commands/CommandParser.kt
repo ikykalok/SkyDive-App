@@ -3,14 +3,14 @@ package com.ikykalok.skydive.core.commands
 import com.ikykalok.skydive.core.config.ExecutionMode
 
 sealed class AgentCommand(val raw: String, val isMutating: Boolean, val isGuideAllowed: Boolean) {
-    // Element (#N) actions — Background-first semantic control
+    // Element (#N) actions
     data class PressElement(val id: Int, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class LongPressElement(val id: Int, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class TypeElement(val id: Int, val text: String, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class FocusElement(val id: Int, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class ScrollElement(val id: Int, val forward: Boolean, val rawLine: String) : AgentCommand(rawLine, true, false)
 
-    // Coordinate / Gesture actions — Drive mode
+    // Gesture / Coordinate actions
     data class Tap(val x: Float, val y: Float, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class DoubleTap(val x: Float, val y: Float, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class LongPress(val x: Float, val y: Float, val rawLine: String) : AgentCommand(rawLine, true, false)
@@ -21,9 +21,14 @@ sealed class AgentCommand(val raw: String, val isMutating: Boolean, val isGuideA
 
     // System & App actions
     data class OpenTarget(val target: String, val rawLine: String) : AgentCommand(rawLine, true, false)
-    data class SystemAction(val action: String, val rawLine: String) : AgentCommand(rawLine, true, false) // back, home, recents, notifications, quick_settings
+    data class SystemAction(val action: String, val rawLine: String) : AgentCommand(rawLine, true, false)
 
-    // Guide / Visual Overlay annotations (always safe & non-blocking)
+    // OpenSky Numbered Controls & Close-Up Inspection
+    data class ShowNumbers(val rawLine: String) : AgentCommand(rawLine, false, true)
+    data class HideNumbers(val rawLine: String) : AgentCommand(rawLine, false, true)
+    data class InspectRegion(val x: Float, val y: Float, val w: Float, val h: Float, val rawLine: String) : AgentCommand(rawLine, false, true)
+
+    // Guide / Visual annotations
     data class PointElement(val id: Int, val label: String, val rawLine: String) : AgentCommand(rawLine, false, true)
     data class PointAt(val x: Float, val y: Float, val label: String, val rawLine: String) : AgentCommand(rawLine, false, true)
     data class Circle(val x: Float, val y: Float, val r: Float, val label: String, val rawLine: String) : AgentCommand(rawLine, false, true)
@@ -38,20 +43,25 @@ sealed class AgentCommand(val raw: String, val isMutating: Boolean, val isGuideA
     data class Stop(val rawLine: String) : AgentCommand(rawLine, false, true)
 }
 
-/**
- * Incremental line-by-line parser matching src/freefall/commands.py semantics.
- * Skips <think>...</think> reasoning blocks and strips markdown bullets/backticks.
- */
 object CommandParser {
     private val elementIdRegex = Regex("""#(\d+)""")
     private val quotedRegex = Regex("\"([^\"]*)\"|'([^']*)'|“([^”]*)”")
     private val bulletPrefix = Regex("""^(?:[-*•]|\d+[.)])\s+""")
+    private val thinkBlockRegex = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+    private val toolTagRegex = Regex("""</?(?:tool_call|function_call|xml)[^>]*>""", RegexOption.IGNORE_CASE)
+
+    /** OpenSky clean output guard: never show raw JSON/XML tool tags on HUD. */
+    fun cleanDisplayText(raw: String): String {
+        val noThink = thinkBlockRegex.replace(raw, "")
+        val noTags = toolTagRegex.replace(noThink, "")
+        val trimmed = noTags.trim()
+        if (trimmed.startsWith("{\"steps\"") || trimmed.startsWith("{\"action\"")) return ""
+        return trimmed
+    }
 
     fun parseLine(rawLine: String): AgentCommand? {
-        var line = rawLine.trim()
-        if (line.isEmpty() || line.startsWith("```") || line.startsWith("<think") || line.startsWith("</think")) {
-            return null
-        }
+        var line = toolTagRegex.replace(rawLine, "").trim()
+        if (line.isEmpty() || line.startsWith("```") || line.startsWith("<think") || line.startsWith("</think")) return null
         line = bulletPrefix.replace(line, "").trim().trim('`').trim()
         if (line.isEmpty()) return null
 
@@ -67,9 +77,12 @@ object CommandParser {
         return when {
             lower == "stop" || lower == "cancel" -> AgentCommand.Stop(line)
             lower == "clear" -> AgentCommand.ClearOverlay(line)
-            lower.startsWith("say ") -> AgentCommand.Say(quoted ?: line.substring(4).trim(), line)
-            lower.startsWith("done") -> AgentCommand.Done(quoted ?: line.removePrefix("done").trim(), line)
-            lower.startsWith("wait ") -> AgentCommand.WaitMs((numbers.firstOrNull()?.toLong() ?: 300L).coerceIn(50L, 10_000L), line)
+            lower == "show numbers" || lower == "numbers on" -> AgentCommand.ShowNumbers(line)
+            lower == "hide numbers" || lower == "numbers off" -> AgentCommand.HideNumbers(line)
+            lower.startsWith("inspect ") && numbers.size >= 4 -> AgentCommand.InspectRegion(numbers[0], numbers[1], numbers[2], numbers[3], line)
+            lower.startsWith("say ") -> AgentCommand.Say(cleanDisplayText(quoted ?: line.substring(4).trim()), line)
+            lower.startsWith("done") -> AgentCommand.Done(cleanDisplayText(quoted ?: line.removePrefix("done").trim()), line)
+            lower.startsWith("wait ") -> AgentCommand.WaitMs((numbers.firstOrNull()?.toLong() ?: 350L).coerceIn(50L, 10_000L), line)
             lower.startsWith("open ") -> AgentCommand.OpenTarget(quoted ?: line.substring(5).trim(), line)
             lower in setOf("back", "go back") -> AgentCommand.SystemAction("back", line)
             lower in setOf("home", "go home") -> AgentCommand.SystemAction("home", line)
@@ -77,21 +90,21 @@ object CommandParser {
             lower in setOf("notifications", "open notifications") -> AgentCommand.SystemAction("notifications", line)
             lower in setOf("quick settings", "quick_settings") -> AgentCommand.SystemAction("quick_settings", line)
 
-            // Guide drawing commands
+            // Guide drawings
             lower.startsWith("point ") && elId != null -> AgentCommand.PointElement(elId, quoted.orEmpty(), line)
             lower.startsWith("point ") && numbers.size >= 2 -> AgentCommand.PointAt(numbers[0], numbers[1], quoted.orEmpty(), line)
             lower.startsWith("circle ") && numbers.size >= 3 -> AgentCommand.Circle(numbers[0], numbers[1], numbers[2], quoted.orEmpty(), line)
             lower.startsWith("arrow ") && numbers.size >= 4 -> AgentCommand.Arrow(numbers[0], numbers[1], numbers[2], numbers[3], quoted.orEmpty(), line)
             (lower.startsWith("highlight ") || lower.startsWith("box ")) && numbers.size >= 4 -> AgentCommand.Highlight(numbers[0], numbers[1], numbers[2], numbers[3], quoted.orEmpty(), line)
 
-            // Element commands (#N)
+            // Element (#N) actions
             (lower.startsWith("press ") || lower.startsWith("click ") || lower.startsWith("tap ")) && elId != null -> AgentCommand.PressElement(elId, line)
             (lower.startsWith("longpress ") || lower.startsWith("long_press ")) && elId != null -> AgentCommand.LongPressElement(elId, line)
             lower.startsWith("focus ") && elId != null -> AgentCommand.FocusElement(elId, line)
             lower.startsWith("type ") && elId != null -> AgentCommand.TypeElement(elId, quoted ?: "", line)
             lower.startsWith("scroll ") && elId != null -> AgentCommand.ScrollElement(elId, !lower.contains("up") && !lower.contains("back"), line)
 
-            // Coordinate / Gesture commands
+            // Gestures
             lower.startsWith("double") && numbers.size >= 2 -> AgentCommand.DoubleTap(numbers[0], numbers[1], line)
             (lower.startsWith("longpress") || lower.startsWith("long_press")) && numbers.size >= 2 -> AgentCommand.LongPress(numbers[0], numbers[1], line)
             (lower.startsWith("click ") || lower.startsWith("tap ")) && numbers.size >= 2 -> AgentCommand.Tap(numbers[0], numbers[1], line)
@@ -103,17 +116,13 @@ object CommandParser {
         }
     }
 
-    /** Enforces strict Guide-mode refusal of every acting command. */
     fun isAllowedInMode(cmd: AgentCommand, mode: ExecutionMode): Boolean = when (mode) {
         ExecutionMode.GUIDE -> cmd.isGuideAllowed
+        ExecutionMode.WATCH -> cmd.isGuideAllowed
         else -> true
     }
 }
 
-/**
- * Buffers streaming token deltas and emits complete command lines immediately
- * as each newline arrives, skipping inline <think>...</think> blocks.
- */
 class IncrementalLineBuffer {
     private val buffer = StringBuilder()
     private var insideThink = false

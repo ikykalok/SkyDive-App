@@ -1,5 +1,6 @@
 package com.ikykalok.skydive
 
+import com.ikykalok.skydive.core.agent.LoopGuard
 import com.ikykalok.skydive.core.commands.AgentCommand
 import com.ikykalok.skydive.core.commands.CommandParser
 import com.ikykalok.skydive.core.commands.IncrementalLineBuffer
@@ -15,7 +16,7 @@ import org.junit.Test
 class CommandParserAndInstantTest {
 
     @Test
-    fun guideModeStrictlyRefusesActingCommands() {
+    fun guideAndWatchModesStrictlyRefuseActingCommands() {
         val tap = CommandParser.parseLine("press #4")!!
         val type = CommandParser.parseLine("type #2 \"hello\"")!!
         val point = CommandParser.parseLine("point #4 \"Tap here\"")!!
@@ -23,50 +24,62 @@ class CommandParserAndInstantTest {
 
         assertFalse(CommandParser.isAllowedInMode(tap, ExecutionMode.GUIDE))
         assertFalse(CommandParser.isAllowedInMode(type, ExecutionMode.GUIDE))
+        assertFalse(CommandParser.isAllowedInMode(tap, ExecutionMode.WATCH))
         assertTrue(CommandParser.isAllowedInMode(point, ExecutionMode.GUIDE))
         assertTrue(CommandParser.isAllowedInMode(say, ExecutionMode.GUIDE))
     }
 
     @Test
-    fun incrementalBufferSkipsThinkBlocks() {
-        val buf = IncrementalLineBuffer()
-        val first = buf.append("<think>\npress #1\n</think>\nsay \"Hello\"\n")
-        assertEquals(1, first.size)
-        assertTrue(first[0] is AgentCommand.Say)
+    fun cleanOutputGuardStripsToolTagsAndRawJson() {
+        assertEquals("Opening YouTube", CommandParser.cleanDisplayText("<think>hmm</think></tool_call>Opening YouTube"))
+        assertEquals("", CommandParser.cleanDisplayText("{\"steps\":[{\"action\":\"click\"}]}"))
     }
 
     @Test
-    fun instantCommandsHandleScrollRepeatHindiAndUrls() {
+    fun incrementalBufferSkipsThinkBlocksAndParsesInspectAndNumbers() {
+        val buf = IncrementalLineBuffer()
+        val first = buf.append("<think>\npress #1\n</think>\nshow numbers\ninspect 10 20 300 400\nsay \"Hello\"\n")
+        assertEquals(3, first.size)
+        assertTrue(first[0] is AgentCommand.ShowNumbers)
+        assertTrue(first[1] is AgentCommand.InspectRegion)
+        assertTrue(first[2] is AgentCommand.Say)
+    }
+
+    @Test
+    fun loopGuardTripsOnRepeatedUnchangedScreenAction() {
+        val guard = LoopGuard(maxRepeats = 2)
+        assertFalse(guard.recordAndCheckStuck("press #5", 12345))
+        assertFalse(guard.recordAndCheckStuck("press #5", 12345))
+        assertTrue(guard.recordAndCheckStuck("press #5", 12345))
+        assertFalse(guard.recordAndCheckStuck("press #5", 99999))
+    }
+
+    @Test
+    fun instantCommandsHandleScrollRepeatMultilingualNumbersAndUrls() {
         val instant = InstantCommands()
         val now = 10_000L
 
-        val scroll = instant.match("scroll down 2", nowMs = now)
-        assertNotNull(scroll)
-        assertTrue(scroll!!.first() is AgentCommand.Scroll)
-
-        // Repeat within 15s
+        assertNotNull(instant.match("scroll down 2", nowMs = now))
         val repeat = instant.match("a little more", nowMs = now + 4_000L)
-        assertNotNull(repeat)
-        val rScroll = repeat!!.first() as AgentCommand.Scroll
-        assertEquals(240f, rScroll.dy, 0.1f)
-
-        // Repeat expired after 15s
+        assertEquals(240f, (repeat!!.first() as AgentCommand.Scroll).dy, 0.1f)
         assertNull(instant.match("again", nowMs = now + 25_000L))
 
-        // Hindi / Hinglish phrases
+        // OpenSky Numbered Controls Overlay commands
+        assertTrue(instant.match("show numbers")!!.first() is AgentCommand.ShowNumbers)
+        assertTrue(instant.match("hide numbers")!!.first() is AgentCommand.HideNumbers)
+        val pick = instant.match("tap 4")!!.first() as AgentCommand.PressElement
+        assertEquals(4, pick.id)
+
+        // Hindi / Hinglish & Multilingual
         assertTrue(instant.match("neeche scroll")!!.first() is AgentCommand.Scroll)
         assertTrue(instant.match("piche jao")!!.first() is AgentCommand.SystemAction)
         assertTrue(instant.match("ruko")!!.first() is AgentCommand.Stop)
+        assertTrue(instant.match("مرر للأسفل")!!.first() is AgentCommand.Scroll)
+        assertTrue(instant.match("向下滚动")!!.first() is AgentCommand.Scroll)
 
-        // Domain auto-https with trailing spoken period stripped
-        val openUrl = instant.match("open example.com.")!!.first() as AgentCommand.OpenTarget
-        assertEquals("https://example.com", openUrl.target)
-
-        // mailto: preserved
-        val mail = instant.match("open mailto:hi@example.com")!!.first() as AgentCommand.OpenTarget
-        assertEquals("mailto:hi@example.com", mail.target)
-
-        // Multi-clause task goes to LLM
+        // Domain auto-https & mailto
+        assertEquals("https://example.com", (instant.match("open example.com.")!!.first() as AgentCommand.OpenTarget).target)
+        assertEquals("mailto:hi@example.com", (instant.match("open mailto:hi@example.com")!!.first() as AgentCommand.OpenTarget).target)
         assertNull(instant.match("open WhatsApp and message mom"))
     }
 }
