@@ -325,7 +325,8 @@ class AgentController(
                             }
                             if (cmd is AgentCommand.Stop) {
                                 stopActiveRun()
-                                return@launch
+                                taskDone = true
+                                break
                             }
                             if (s.loopGuardEnabled && cmd.isMutating && loopGuard.recordAndCheckStuck(cmd.raw, screenHash)) {
                                 loopBreakHint = "Previous action '${cmd.raw}' did not change the screen. Try scrolling, a different #N, or finish."

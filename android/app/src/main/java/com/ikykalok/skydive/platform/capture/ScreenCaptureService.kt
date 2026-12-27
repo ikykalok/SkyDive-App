@@ -243,7 +243,7 @@ class ScreenCaptureService : Service() {
             w, h, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface,
-            projectionCallback,
+            null,
             workerHandler
         )
         isCapturing = true

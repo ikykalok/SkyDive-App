@@ -137,8 +137,6 @@ class VoiceController(
         val url = when (engine) {
             SttEngine.GROQ -> "https://api.groq.com/openai/v1/audio/transcriptions"
             SttEngine.OPENAI -> "https://api.openai.com/v1/audio/transcriptions"
-            SttEngine.DEEPSEEK -> "https://api.deepseek.com/v1/tools/asr"
-            SttEngine.WHISPER_LOCAL -> "http://127.0.0.1:8178/v1/audio/transcriptions"
             else -> "${baseUrl.trimEnd('/')}/audio/transcriptions"
         }
         val model = engine.id.substringAfter(':', "whisper-1")
