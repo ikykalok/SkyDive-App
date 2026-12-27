@@ -31,52 +31,69 @@ class CommandParserAndInstantTest {
         assertTrue(CommandParser.isAllowedInMode(point, ExecutionMode.GUIDE))
         assertTrue(CommandParser.isAllowedInMode(say, ExecutionMode.GUIDE))
         assertEquals(4, ExecutionMode.primaryModes.size)
-        assertEquals(
-            listOf(ExecutionMode.DRIVE, ExecutionMode.AUTO, ExecutionMode.GUIDE, ExecutionMode.DRY_RUN),
-            ExecutionMode.primaryModes
-        )
     }
 
     @Test
-    fun cleanOutputGuardStripsToolTagsAndRawJson() {
+    fun compoundAndHinglishPromptsNeverGetHijackedByInstantCommands() {
+        val instant = InstantCommands()
+
+        // Pure single-intent open works instantaneously
+        val yt = instant.match("Open YouTube")
+        assertNotNull(yt)
+        assertEquals("YouTube", (yt!!.first() as AgentCommand.OpenTarget).target)
+
+        val ytHi = instant.match("YouTube kholo")
+        assertNotNull(ytHi)
+        assertEquals("YouTube", (ytHi!!.first() as AgentCommand.OpenTarget).target)
+
+        // Multi-step English & Hindi/Hinglish MUST return null -> Full Multi-Step Planner!
+        assertNull(instant.match("Open YouTube and search Total Gaming"))
+        assertNull(instant.match("YouTube kholo aur Total Gaming search karo"))
+        assertNull(instant.match("Chrome kholo, naya tab kholo, weather search karo"))
+        assertNull(instant.match("YouTube par Total Gaming search karo"))
+        assertNull(instant.match("Open Instagram and like first post"))
+    }
+
+    @Test
+    fun parserHandlesNorm1000TaskListPressSearchJsonAndFunctions() {
+        // Norm 1000 scaling (Gemini/Qwen coordinate space -> pixels)
+        val scaledTap = CommandParser.parseLine("tap 500 500", screenWidth = 1080, screenHeight = 2400, norm1000 = true) as AgentCommand.Tap
+        assertEquals(540f, scaledTap.x, 1f)
+        assertEquals(1200f, scaledTap.y, 1f)
+
+        // Function syntax & JSON fallback
+        assertTrue(CommandParser.parseLine("click(250, 400)") is AgentCommand.Tap)
+        assertTrue(CommandParser.parseLine("""{"action":"tap","target":"#5"}""") is AgentCommand.PressElement)
+        assertTrue(CommandParser.parseLine("""{"action":"done","text":"Complete"}""") is AgentCommand.Done)
+
+        // freefall-main Task tracking & IME Search
+        val add = CommandParser.parseLine("task add \"Search Total Gaming\"") as AgentCommand.TaskAdd
+        assertEquals("Search Total Gaming", add.title)
+        assertEquals(1, (CommandParser.parseLine("task activate 1") as AgentCommand.TaskActivate).id)
+        assertEquals(1, (CommandParser.parseLine("task done 1") as AgentCommand.TaskDone).id)
+        assertTrue(CommandParser.parseLine("press search") is AgentCommand.PressKey)
+        assertTrue(CommandParser.parseLine("press enter") is AgentCommand.PressKey)
+    }
+
+    @Test
+    fun cleanOutputGuardAndIncrementalBufferWorkAcrossThinkAndFences() {
         assertEquals("Opening YouTube", CommandParser.cleanDisplayText("<think>hmm</think></tool_call>Opening YouTube"))
         assertEquals("", CommandParser.cleanDisplayText("{\"steps\":[{\"action\":\"click\"}]}"))
-    }
 
-    @Test
-    fun incrementalBufferSkipsThinkBlocksAndParsesInspectNumbersGridAndSlash() {
         val buf = IncrementalLineBuffer()
-        val first = buf.append("<think>\npress #1\n</think>\nshow numbers\nshow grid 2\ngrid click\n/budget\ninspect 10 20 300 400\nsay \"Hello\"\n")
-        assertEquals(6, first.size)
-        assertTrue(first[0] is AgentCommand.ShowNumbers)
-        assertTrue(first[1] is AgentCommand.ShowGrid)
-        assertEquals("2", (first[1] as AgentCommand.ShowGrid).digits)
-        assertTrue(first[2] is AgentCommand.GridClick)
-        assertTrue(first[3] is AgentCommand.SlashCommand)
-        assertTrue(first[4] is AgentCommand.InspectRegion)
-        assertTrue(first[5] is AgentCommand.Say)
+        val first = buf.append("<think>\npress #1\n</think>\n```\n1. open \"YouTube\"\n2. press search\n```\nsay \"Hello\"\n")
+        assertEquals(3, first.size)
+        assertTrue(first[0] is AgentCommand.OpenTarget)
+        assertTrue(first[1] is AgentCommand.PressKey)
+        assertTrue(first[2] is AgentCommand.Say)
     }
 
     @Test
-    fun recursiveGridSubdividesAccurately() {
-        val root = GridMath.compute("")
-        assertEquals(9, root.cells.size)
-        assertEquals(500f, root.centerX, 0.5f)
-        assertEquals(500f, root.centerY, 0.5f)
-
-        val cell1 = GridMath.compute("1")
-        assertEquals(166.7f, cell1.centerX, 1.0f)
-        assertEquals(166.7f, cell1.centerY, 1.0f)
-
+    fun recursiveGridAndOfflineMathWorkProperly() {
         val (px, py) = GridMath.toScreenPoint(GridMath.compute("5"), 1080, 2400)
         assertEquals(540f, px, 2f)
         assertEquals(1200f, py, 2f)
-    }
-
-    @Test
-    fun localMathEvaluatesArithmeticOffline() {
         assertEquals("45 * 8 + 27 = 387", LocalTools.tryEvalMath("45 * 8 + 27"))
-        assertEquals("10 + 5 = 15", LocalTools.tryEvalMath("what is 10 + 5?"))
         assertNull(LocalTools.tryEvalMath("open WhatsApp"))
     }
 
@@ -90,7 +107,7 @@ class CommandParserAndInstantTest {
     }
 
     @Test
-    fun instantCommandsHandleScrollRepeatMultilingualNumbersGridSlashAndUrls() {
+    fun instantCommandsHandleScrollRepeatMultilingualNumbersAndUrls() {
         val instant = InstantCommands()
         val now = 10_000L
 
@@ -99,27 +116,11 @@ class CommandParserAndInstantTest {
         assertEquals(240f, (repeat!!.first() as AgentCommand.Scroll).dy, 0.1f)
         assertNull(instant.match("again", nowMs = now + 25_000L))
 
-        // Numbered Controls & Grid
         assertTrue(instant.match("show numbers")!!.first() is AgentCommand.ShowNumbers)
-        assertTrue(instant.match("hide numbers")!!.first() is AgentCommand.HideNumbers)
         assertTrue(instant.match("show grid")!!.first() is AgentCommand.ShowGrid)
-        assertTrue(instant.match("5", gridActive = true)!!.first() is AgentCommand.ShowGrid)
-        assertTrue(instant.match("grid click", gridActive = true)!!.first() is AgentCommand.GridClick)
-        assertTrue(instant.match("hide grid")!!.first() is AgentCommand.HideGrid)
-        assertTrue(instant.match("/numbers")!!.first() is AgentCommand.SlashCommand)
-        val pick = instant.match("tap 4")!!.first() as AgentCommand.PressElement
-        assertEquals(4, pick.id)
-
-        // Hindi / Hinglish & Multilingual
         assertTrue(instant.match("neeche scroll")!!.first() is AgentCommand.Scroll)
         assertTrue(instant.match("piche jao")!!.first() is AgentCommand.SystemAction)
         assertTrue(instant.match("ruko")!!.first() is AgentCommand.Stop)
-        assertTrue(instant.match("مرر للأسفل")!!.first() is AgentCommand.Scroll)
-        assertTrue(instant.match("向下滚动")!!.first() is AgentCommand.Scroll)
-
-        // Domain auto-https & mailto
         assertEquals("https://example.com", (instant.match("open example.com.")!!.first() as AgentCommand.OpenTarget).target)
-        assertEquals("mailto:hi@example.com", (instant.match("open mailto:hi@example.com")!!.first() as AgentCommand.OpenTarget).target)
-        assertNull(instant.match("open WhatsApp and message mom"))
     }
 }

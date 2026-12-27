@@ -21,13 +21,16 @@ import com.ikykalok.skydive.ui.screens.SettingsScreen
 import com.ikykalok.skydive.ui.theme.SkyDiveTheme
 
 /**
- * Crash-safe MainActivity:
- * - Launches directly into ultra-simple HomeScreen (inline 1-box API Connect!)
- * - Requests POST_NOTIFICATIONS + RECORD_AUDIO safely before starting HUD/mic.
+ * Crash-safe MainActivity (`SkyDive v1.0.3`):
+ * - Requests POST_NOTIFICATIONS + RECORD_AUDIO cleanly.
  * - Starts MediaProjection ONLY after RESULT_OK (zero Android 14/15 SecurityException!).
- * - OpenSky privacy auto-mute pauses mic whenever Settings opens.
+ * - Starts Hands-Free Voice ONLY AFTER the MediaProjection dialog finishes so the system
+ *   popup never steals audio/window focus or kills SpeechRecognizer!
+ * - Privacy auto-mute pauses mic whenever Settings opens.
  */
 class MainActivity : ComponentActivity() {
+
+    private var startVoiceAfterCapture = false
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -35,11 +38,16 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             ScreenCaptureService.start(this, result.resultCode, result.data)
         }
+        if (startVoiceAfterCapture) {
+            startVoiceAfterCapture = false
+            val app = application as SkyDiveApplication
+            app.agentController.startHandsFreeSession()
+        }
     }
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* Permissions checked cleanly before use; never crash if denied */ }
+    ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,11 +67,11 @@ class MainActivity : ComponentActivity() {
                         app = app,
                         onOpenSettings = {
                             if (app.agentController.currentSettings().autoMuteInSettings) {
-                                app.agentController.voiceController.cancelListening()
+                                app.agentController.pauseListeningForPrivacy()
                             }
                             screen = "settings"
                         },
-                        onRequestScreenCapture = { requestMediaProjectionSafely() }
+                        onStartSession = { requestCaptureThenStartSession(app) }
                     )
                 }
             }
@@ -85,11 +93,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestMediaProjectionSafely() {
-        if (ScreenCaptureService.isCapturing) return
+    private fun requestCaptureThenStartSession(app: SkyDiveApplication) {
+        if (ScreenCaptureService.isCapturing) {
+            app.agentController.startHandsFreeSession()
+            return
+        }
+        startVoiceAfterCapture = true
         runCatching {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+        }.onFailure {
+            startVoiceAfterCapture = false
+            app.agentController.startHandsFreeSession()
         }
     }
 }

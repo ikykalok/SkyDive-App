@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,19 +13,27 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -60,17 +69,17 @@ import com.ikykalok.skydive.ui.theme.SkyDiveColors
 import kotlinx.coroutines.launch
 
 /**
- * SkyDive v1.0.2 Warm Stationery Home Screen (DESIGN.md Light Theme ONLY):
- * - ALL 4 primary modes (Drive, Auto, Guide, Dry-run) unlocked & 1-tap selectable directly here!
- * - Quick Watch pill + # Numbers & Grid tools right at your fingertips.
- * - Clean 1-box "Paste your API key" -> Connect (ZERO Base URL clutter).
- * - Seamless in-app zero-uninstall updater banner.
+ * SkyDive v1.0.3 Warm Stationery Home Screen (DESIGN.md Light Theme ONLY):
+ * - ALL 4 modes (Drive, Auto, Guide, Dry-run) + Live Mode live cleanly HERE (never cluttering Top HUD!).
+ * - Every Home arrow (Submit Arrow ->, Pointer Glide Preview Arrow, Quick Example Chevrons ->,
+ *   and History Replay Chevrons ->) is wired to an active, instant action!
+ * - True Hands-Free Start flow: starts MediaProjection cleanly FIRST, then continuous mic + gliding arrow!
  */
 @Composable
 fun HomeScreen(
     app: SkyDiveApplication,
     onOpenSettings: () -> Unit,
-    onRequestScreenCapture: () -> Unit
+    onStartSession: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -84,7 +93,6 @@ fun HomeScreen(
     var showKey by remember { mutableStateOf(false) }
     var connecting by remember { mutableStateOf(false) }
     var connectResult by remember { mutableStateOf<DetectionResult?>(null) }
-    // User draft stays completely untouched by voice UI status updates!
     var taskText by remember { mutableStateOf("") }
 
     val axOk = SkyDiveAccessibilityService.instance != null
@@ -140,12 +148,12 @@ fun HomeScreen(
             else -> {}
         }
 
-        // 1-Box Universal API Connect Card (shown cleanly whenever not connected yet!)
+        // 1-Box Universal API Connect Card (shown when disconnected)
         if (!settings.apiConnected) {
             StationeryCard(borderColor = SkyDiveColors.AccentTeal) {
                 Text("Connect Any AI API", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Paste any key (Gemini, NVIDIA, Anthropic, OpenAI, DeepSeek, xAI, OpenRouter, Groq & more). Custom/local servers are inside Settings.",
+                    "Paste any key (Gemini, NVIDIA, Anthropic, OpenAI, DeepSeek, xAI, OpenRouter, Groq & more). Local servers are in Settings.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -211,61 +219,65 @@ fun HomeScreen(
             }
         }
 
-        // Missing-Permissions-Only Readiness Banner
+        // Missing-Permissions-Only Banner
         if (!axOk || !overlayOk) {
             StationeryCard(containerColor = SkyDiveColors.Blush.copy(alpha = 0.45f)) {
                 Text("Quick permissions needed", style = MaterialTheme.typography.titleMedium)
                 if (!axOk) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Accessibility Control (taps, typing & paste)", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
+                        Text("Accessibility Control (taps, typing & search)", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
                         CapsuleGhostButton("Fix", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } })
                     }
                 }
                 if (!overlayOk) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Floating Capsule HUD & Navigation Arrow", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
+                        Text("Floating Pill HUD & Gliding Arrow", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
                         CapsuleGhostButton("Fix", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) } })
                     }
                 }
             }
         }
 
-        // Center Hero Start / Stop Card
+        // Center Hero Start / Stop + Task Bar with Working Submit Arrow (->) & Pointer Arrow Test
         StationeryCard {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when {
-                            voiceState.transcribing -> "Transcribing…"
-                            voiceState.listening -> voiceState.partialTranscript.ifBlank { "Listening…" }
+                            voiceState.transcribing -> "Understanding speech…"
+                            voiceState.listening -> voiceState.partialTranscript.ifBlank { "Hands-Free Listening…" }
                             uiState.isRunning || TopHudOverlayService.isRunning -> uiState.statusText
-                            else -> "Ready • ${uiState.activeMode.title} Mode"
+                            else -> "Ready • ${uiState.activeMode.title}${if (settings.liveModeEnabled) " + Live" else ""}"
                         },
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = buildString {
-                            if (settings.apiConnected) append("${settings.providerDisplayName} • ${settings.modelId}")
-                            else append("Connect an API above to start")
-                            append(" • Safety: ${settings.approvalTier.title}")
-                        },
+                        text = if (settings.apiConnected) "${settings.providerDisplayName} • ${settings.modelId} • Safety: ${settings.approvalTier.title}"
+                        else "Connect any AI key above to unlock full tasks",
                         style = MaterialTheme.typography.bodySmall
                     )
+                }
+                // Interactive Navigation Arrow Preview Button — works immediately!
+                IconButton(onClick = {
+                    if (!overlayOk) {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) }
+                    } else {
+                        app.agentController.demoPointerGlide()
+                    }
+                }) {
+                    Icon(Icons.Default.NearMe, contentDescription = "Test Floating Arrow", tint = SkyDiveColors.AccentTeal)
                 }
                 WaveformBars(active = voiceState.listening || uiState.phase == HudPhase.ACTING, rms = voiceState.rmsLevel)
             }
 
-            if (voiceState.statusNote.isNotBlank() && !voiceState.listening && !uiState.isRunning) {
-                Text(voiceState.statusNote, fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
-            }
-
-            val active = uiState.isRunning || voiceState.listening
+            val active = uiState.sessionActive || uiState.isRunning || voiceState.listening || TopHudOverlayService.isRunning
             CapsulePrimaryButton(
-                text = if (active) "Stop SkyDive" else "Start SkyDive",
+                text = if (active) "Stop SkyDive" else "Start SkyDive (Hands-Free)",
                 containerColor = if (active) SkyDiveColors.ErrorCrimson else SkyDiveColors.AccentTeal,
                 onClick = {
                     if (active) {
                         app.agentController.stopActiveRun()
+                        TopHudOverlayService.stop(context)
                     } else {
                         if (!overlayOk) {
                             runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) }
@@ -275,58 +287,48 @@ fun HomeScreen(
                             runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                             return@CapsulePrimaryButton
                         }
-                        app.agentController.startSessionHud()
-                        onRequestScreenCapture()
-                        app.agentController.startVoiceListening()
+                        onStartSession()
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             )
 
+            // Ask / Type Bar with ALWAYS-VISIBLE clickable Submit Arrow (->) + Mic Button!
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = taskText,
                     onValueChange = { taskText = it },
-                    label = { Text("Ask, type, or /slash command…") },
+                    label = { Text("Ask in Hindi, Hinglish or English…") },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = {
-                    app.agentController.startSessionHud()
-                    app.agentController.startVoiceListening()
-                }) {
-                    Icon(Icons.Default.Mic, contentDescription = "Voice", tint = SkyDiveColors.AccentTeal)
-                }
-            }
-            if (taskText.isNotBlank()) {
-                CapsulePrimaryButton(
-                    text = "Run Task",
+                FilledIconButton(
                     onClick = {
-                        app.agentController.runPrompt(taskText)
-                        taskText = ""
+                        val query = taskText.trim()
+                        if (query.isNotEmpty()) {
+                            taskText = ""
+                            app.agentController.runPrompt(query)
+                        } else {
+                            app.agentController.startVoiceListening()
+                        }
                     },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            // Instant tool chips
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                CapsuleGhostButton("# Numbers", onClick = {
-                    app.agentController.startSessionHud()
-                    app.agentController.toggleNumberedControls()
-                })
-                CapsuleGhostButton("⊞ Grid", onClick = {
-                    app.agentController.startSessionHud()
-                    app.agentController.toggleGrid()
-                })
-                CapsuleGhostButton("Watch", onClick = {
-                    app.agentController.setMode(ExecutionMode.WATCH)
-                })
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = if (taskText.isNotBlank()) SkyDiveColors.AccentTeal else SkyDiveColors.SurfaceBand,
+                        contentColor = if (taskText.isNotBlank()) SkyDiveColors.White else SkyDiveColors.AccentTeal
+                    ),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = if (taskText.isNotBlank()) Icons.AutoMirrored.Filled.ArrowForward else Icons.Default.Mic,
+                        contentDescription = if (taskText.isNotBlank()) "Run task" else "Speak"
+                    )
+                }
             }
         }
 
-        // Inline Live Response Card
-        if (uiState.streamingResponse.isNotBlank() || uiState.errorText != null || uiState.recentSteps.isNotEmpty()) {
+        // Inline Live Task Progress, Multi-Step Checklist & Answer Card
+        if (uiState.streamingResponse.isNotBlank() || uiState.errorText != null || uiState.recentSteps.isNotEmpty() || uiState.tasks.isNotEmpty()) {
             StationeryCard(
                 containerColor = if (uiState.errorText != null) SkyDiveColors.Blush else SkyDiveColors.PaperElevated,
                 borderColor = if (uiState.errorText != null) SkyDiveColors.ErrorCrimson else SkyDiveColors.Hairline
@@ -335,18 +337,21 @@ fun HomeScreen(
                     Text(uiState.errorText!!, color = SkyDiveColors.ErrorCrimson, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 } else {
                     if (uiState.streamingResponse.isNotBlank()) Text(uiState.streamingResponse, color = SkyDiveColors.Ink, fontSize = 13.5.sp)
+                    uiState.tasks.forEach { t ->
+                        val badge = when (t.status) {
+                            "done" -> "✓"
+                            "active" -> "▶"
+                            else -> "○"
+                        }
+                        Text("$badge ${t.title}", color = if (t.status == "active") SkyDiveColors.AccentTeal else SkyDiveColors.CardSoftInk, fontSize = 12.sp, fontWeight = if (t.status == "active") FontWeight.SemiBold else FontWeight.Normal)
+                    }
                     uiState.recentSteps.takeLast(5).forEach { step -> Text("• $step", color = SkyDiveColors.CardSoftInk, fontSize = 12.sp) }
                 }
             }
         }
 
-        // Unified 1-Tap 4-Mode Switcher (ZERO Settings lockouts!)
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Mode (1-Tap Instant Switch)", style = MaterialTheme.typography.titleMedium)
-            if (uiState.activeMode == ExecutionMode.WATCH) {
-                StatusPill("Watch Active", ok = true, onClick = { app.agentController.setMode(ExecutionMode.DRIVE) })
-            }
-        }
+        // Unified 1-Tap 4-Mode Switcher (Strictly inside Main App — ZERO clutter on Top HUD!)
+        Text("Mode", style = MaterialTheme.typography.titleMedium)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ModeSelectorCard(ExecutionMode.DRIVE.title, ExecutionMode.DRIVE.shortDescription, uiState.activeMode == ExecutionMode.DRIVE, true, { app.agentController.setMode(ExecutionMode.DRIVE) }, Modifier.weight(1f))
@@ -358,18 +363,62 @@ fun HomeScreen(
             }
         }
 
-        // Recent Tasks Replay
+        // 1-Tap Hands-Free Live Mode Card right on Home
+        StationeryCard(containerColor = if (settings.liveModeEnabled) SkyDiveColors.CardActive else SkyDiveColors.PaperElevated) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Live Hands-Free Mode", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.Ink)
+                    Text("Continuous mic + live screen stream across ALL providers. Speak anytime without tapping Mic.", fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
+                }
+                Switch(
+                    checked = settings.liveModeEnabled,
+                    onCheckedChange = { app.agentController.setLiveMode(it) },
+                    colors = SwitchDefaults.colors(checkedThumbColor = SkyDiveColors.White, checkedTrackColor = SkyDiveColors.AccentTeal)
+                )
+            }
+        }
+
+        // Try a Multi-Step Example (every arrow chevron runs immediately!)
+        val quickExamples = listOf(
+            "YouTube kholo aur Total Gaming search karo",
+            "Chrome open karo, naya tab kholo aur weather search karo",
+            "Open Settings and check Wi-Fi status"
+        )
+        Text("Try Multi-Step Tasks", style = MaterialTheme.typography.titleMedium)
+        StationeryCard {
+            quickExamples.forEach { sample ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { app.agentController.runPrompt(sample) }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(sample, fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f).padding(end = 8.dp))
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Run example", tint = SkyDiveColors.AccentTeal, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Recent Tasks with active Arrow trigger
         val recent = remember(uiState.isRunning) { app.historyStore.list().take(3) }
         if (recent.isNotEmpty()) {
             Text("Recent Tasks", style = MaterialTheme.typography.titleMedium)
             recent.forEach { entry ->
                 StationeryCard {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { app.agentController.runPrompt(entry.prompt) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(entry.prompt, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = SkyDiveColors.Ink)
                             Text("${entry.status} • ${entry.mode} • ${entry.clocks.feedbackMs.coerceAtLeast(entry.clocks.dispatchMs)}ms", fontSize = 11.sp, color = SkyDiveColors.SoftInk)
                         }
-                        CapsuleGhostButton("Replay", onClick = { app.agentController.runPrompt(entry.prompt) })
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Replay task", tint = SkyDiveColors.AccentTeal, modifier = Modifier.size(20.dp))
                     }
                 }
             }

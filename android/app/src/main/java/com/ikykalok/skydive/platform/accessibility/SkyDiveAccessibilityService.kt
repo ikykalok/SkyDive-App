@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
@@ -24,16 +25,18 @@ data class UiElementNode(
     val isPassword: Boolean,
     val isClickable: Boolean,
     val isEditable: Boolean,
-    val packageName: String
+    val packageName: String,
+    val isScrollable: Boolean = false
 )
 
 /**
- * Hardened Android AccessibilityService (SkyDive v1.0.2):
- * - O(1) ConcurrentHashMap lookup for #N elements (capped at 48 numbered badges).
- * - STRICT password protection (NEVER reads isPassword text) & per-app EXCLUDE blocking.
- * - Automatic dispatchGesture fallback when ACTION_CLICK returns false (Chrome, YouTube, WebViews!).
+ * Hardened Android AccessibilityService (`SkyDive v1.0.3`):
+ * - Extracts up to 60 rich interactive elements (with clickable/editable/scrollable & coordinates).
+ * - Automatic dispatchGesture fallback when ACTION_CLICK returns false (YouTube, Chrome, WebViews!).
+ * - Real IME Enter / Search submission (`ACTION_IME_ENTER` on API 30+ + keyboard/suggestion button fallback!).
  * - Clipboard + ACTION_PASTE text entry fallback (restoring prior clipboard safely!).
- * - Volume Down double-press within 1s = instant kill switch.
+ * - Strict password redaction & per-app privacy blocking (`EXCLUDE` / `OBSERVE_ONLY`).
+ * - Double Volume-Down kill switch.
  */
 class SkyDiveAccessibilityService : AccessibilityService() {
 
@@ -104,7 +107,6 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         return super.onKeyEvent(event)
     }
 
-    /** Extracts compact interactive nodes (#1..#48) while strictly honoring privacy rules. */
     fun extractInteractiveNodes(privatePackage: String?): List<UiElementNode> {
         val root = runCatching { rootInActiveWindow }.getOrNull() ?: return emptyList()
         val rootPkg = root.packageName?.toString().orEmpty()
@@ -123,7 +125,7 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         var nextId = 1
 
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 28 || nextId > 48) return
+            if (node == null || depth > 28 || nextId > 60) return
             if (!node.isVisibleToUser) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
@@ -153,7 +155,8 @@ class SkyDiveAccessibilityService : AccessibilityService() {
                         isPassword = isPw,
                         isClickable = node.isClickable || node.isLongClickable,
                         isEditable = node.isEditable,
-                        packageName = node.packageName?.toString().orEmpty()
+                        packageName = node.packageName?.toString().orEmpty(),
+                        isScrollable = node.isScrollable
                     )
                 )
             }
@@ -168,7 +171,6 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         return out
     }
 
-    /** Returns a compact hash of the active UI tree for LoopGuard & check_steps verification. */
     fun computeTreeHash(nodes: List<UiElementNode>): Int {
         var h = currentForegroundPackage.hashCode()
         nodes.take(40).forEach { n ->
@@ -215,10 +217,6 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         passwordRects = rects
     }
 
-    /**
-     * Clicks node #N via Accessibility first, automatically falling back to parent click
-     * or real center tap gesture if the app ignores ACTION_CLICK.
-     */
     fun performNodeClick(id: Int, expectedLabel: String? = null, allowGestureFallback: Boolean = true): Boolean {
         val node = nodeMap[id] ?: return false
         runCatching { node.refresh() }
@@ -280,18 +278,20 @@ class SkyDiveAccessibilityService : AccessibilityService() {
     fun performNodeSetText(id: Int, text: String): Boolean {
         val node = nodeMap[id] ?: return false
         runCatching { node.refresh() }
-        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false) && !rect.isEmpty) {
+            dispatchTap(rect.exactCenterX(), rect.exactCenterY())
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         if (runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)) return true
-        // Clipboard + ACTION_PASTE fallback (restores previous clipboard safely!)
         return pasteViaClipboard(node, text)
     }
 
     fun performFocusedSetText(text: String): Boolean {
-        val focused = runCatching { rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
-            ?: return false
+        val focused = findBestEditableNode() ?: return false
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
@@ -299,22 +299,91 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         return pasteViaClipboard(focused, text)
     }
 
+    fun clearFocusedText(): Boolean {
+        val focused = findBestEditableNode() ?: return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+        }
+        return runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+    }
+
+    /**
+     * Submits a search/address bar reliably across YouTube, Chrome, Play Store & messaging apps:
+     * 1. Tries API 30+ AccessibilityAction.ACTION_IME_ENTER on focused/editable node.
+     * 2. Scans on-screen keyboard / toolbar for a "Search" / "Go" / "Done" button.
+     * 3. Falls back to tapping bottom-right IME Enter key area when keyboard window is open.
+     */
+    fun performImeEnterOrSearch(): Pair<Boolean, Pair<Float, Float>?> {
+        val focused = findBestEditableNode()
+        if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val imeOk = runCatching {
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }.getOrDefault(false)
+            if (imeOk) {
+                val r = Rect()
+                focused.getBoundsInScreen(r)
+                return true to (if (!r.isEmpty) r.exactCenterX() to r.exactCenterY() else null)
+            }
+        }
+
+        // Check keyboard windows or visible toolbar for explicit Search/Go/Send button
+        val searchLabels = setOf("search", "go", "enter", "done", "submit", "send")
+        runCatching {
+            for (win in windows) {
+                val root = win.root ?: continue
+                var foundNode: AccessibilityNodeInfo? = null
+                fun scan(n: AccessibilityNodeInfo?, depth: Int) {
+                    if (foundNode != null || n == null || depth > 14 || !n.isVisibleToUser) return
+                    val lbl = (n.contentDescription?.toString() ?: n.text?.toString() ?: "").trim().lowercase()
+                    if (lbl in searchLabels && n.isClickable && !n.isEditable) {
+                        foundNode = n
+                        return
+                    }
+                    for (i in 0 until n.childCount) scan(runCatching { n.getChild(i) }.getOrNull(), depth + 1)
+                }
+                scan(root, 0)
+                val target = foundNode
+                if (target != null) {
+                    val r = Rect()
+                    target.getBoundsInScreen(r)
+                    val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false) ||
+                        (!r.isEmpty && dispatchTap(r.exactCenterX(), r.exactCenterY()))
+                    if (ok) return true to (if (!r.isEmpty) r.exactCenterX() to r.exactCenterY() else null)
+                }
+            }
+        }
+
+        // Soft keyboard bottom-right Enter/Search key fallback (works reliably on Gboard/Samsung/MIUI!)
+        val hasIme = runCatching { windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }.getOrDefault(false)
+        if (hasIme) {
+            val dm = resources.displayMetrics
+            val x = dm.widthPixels * 0.91f
+            val y = dm.heightPixels * 0.91f
+            dispatchTap(x, y)
+            return true to (x to y)
+        }
+        return false to null
+    }
+
+    private fun findBestEditableNode(): AccessibilityNodeInfo? {
+        runCatching { rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()?.let { return it }
+        val editableId = lastVisibleNodes.firstOrNull { it.isEditable && !it.isPassword }?.id
+        return if (editableId != null) nodeMap[editableId] else null
+    }
+
     private fun pasteViaClipboard(node: AccessibilityNodeInfo, text: String): Boolean = runCatching {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val previous = cm.primaryClip
         cm.setPrimaryClip(ClipData.newPlainText("skydive_input", text))
         val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        if (previous != null) {
-            cm.setPrimaryClip(previous)
-        }
+        if (previous != null) cm.setPrimaryClip(previous)
         pasted
     }.getOrDefault(false)
 
     fun performNodeScroll(id: Int, forward: Boolean): Boolean {
         val node = nodeMap[id] ?: return false
         runCatching { node.refresh() }
-        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         if (runCatching { node.performAction(action) }.getOrDefault(false)) return true
         val dm = resources.displayMetrics
         val cx = dm.widthPixels / 2f

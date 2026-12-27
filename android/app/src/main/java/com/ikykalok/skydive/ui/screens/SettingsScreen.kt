@@ -266,17 +266,17 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Pointer, Companion, Grid & Verification
+        // 2. Modes, Pointer Arrow & Speed
         StationeryCard {
-            Text("2. Pointer, HUD & Verification", style = MaterialTheme.typography.titleMedium)
-            SettingSwitchRow("Show Animated Navigation Arrow", "Glides visibly before every tap or scroll.", settings.showPointerArrow) { c ->
+            Text("2. Modes, Pointer Arrow & Speed", style = MaterialTheme.typography.titleMedium)
+            SettingSwitchRow("Show Animated Navigation Arrow", "Full-screen gliding cursor before every tap or scroll.", settings.showPointerArrow) { c ->
                 app.agentController.updateSettings { it.copy(showPointerArrow = c) }
             }
-            SettingSwitchRow("Show Skywing Companion Badge", "Animated wing companion reacting across 7 live states.", settings.showSkywingCompanion) { c ->
-                app.agentController.updateSettings { it.copy(showSkywingCompanion = c) }
-            }
-            SettingSwitchRow("Show Recursive 3×3 Grid Button", "Pixel-precise aiming for unlabeled canvas/WebView apps.", settings.showGridShortcut) { c ->
-                app.agentController.updateSettings { it.copy(showGridShortcut = c) }
+            Text("Arrow Glide Speed: ${settings.arrowGlideMs}ms", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CapsuleGhostButton("Fast (220ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 220L) } })
+                CapsuleGhostButton("Smooth (320ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 320L) } })
+                CapsuleGhostButton("Calm (450ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 450L) } })
             }
             SettingSwitchRow("Check Each Step (check_steps)", "Verifies screen changed after actions; auto-retries with gesture tap.", settings.checkEachStep) { c ->
                 app.agentController.updateSettings { it.copy(checkEachStep = c) }
@@ -293,12 +293,6 @@ fun SettingsScreen(
                     CapsuleGhostButton(vm.title, onClick = { app.agentController.updateSettings { it.copy(verificationMode = vm) } })
                 }
             }
-            Text("Capsule Size: ${settings.hudCapsuleSize.label}", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                CapsuleSize.entries.forEach { cs ->
-                    CapsuleGhostButton(cs.label, onClick = { app.agentController.updateSettings { it.copy(hudCapsuleSize = cs) } })
-                }
-            }
             Text("Control Pacing: ${settings.pacing.label}", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ControlPacing.entries.forEach { p ->
@@ -307,10 +301,16 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Voice & Language (Multi-engine STT + Wide Endpointing)
+        // 3. Voice, Hands-Free & Live Mode
         StationeryCard {
-            Text("3. Voice & Language", style = MaterialTheme.typography.titleMedium)
-            SettingSwitchRow("Wide Endpointing Silence", "Waits 2.2s before cutting off so natural pauses work smoothly.", settings.wideEndpointing) { c ->
+            Text("3. Voice, Hands-Free & Live Mode", style = MaterialTheme.typography.titleMedium)
+            SettingSwitchRow("Hands-Free Continuous Listening", "Automatically listens again after each task without tapping Mic.", settings.handsFreeContinuous) { c ->
+                app.agentController.updateSettings { it.copy(handsFreeContinuous = c) }
+            }
+            SettingSwitchRow("Live Mode (Voice + Screen)", "Continuous voice + screen observation across all AI providers.", settings.liveModeEnabled) { c ->
+                app.agentController.setLiveMode(c)
+            }
+            SettingSwitchRow("Wide Pause Tolerance (2.5s)", "Lets you finish long multi-step sentences in Hindi/Hinglish/English.", settings.wideEndpointing) { c ->
                 app.agentController.updateSettings { it.copy(wideEndpointing = c) }
             }
             SettingSwitchRow("Spoken Replies", "Reads concise answers aloud via system voice (interruptible).", settings.spokenReplies) { c ->

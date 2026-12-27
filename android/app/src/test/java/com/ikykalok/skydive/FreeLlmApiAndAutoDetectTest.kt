@@ -2,6 +2,7 @@ package com.ikykalok.skydive
 
 import com.ikykalok.skydive.core.providers.ApiAutoDetector
 import com.ikykalok.skydive.core.providers.FreeLlmApiAdapter
+import com.ikykalok.skydive.core.providers.LlmClient
 import com.ikykalok.skydive.core.providers.SecretRedactor
 import com.ikykalok.skydive.core.providers.SkyDiveNetworkPolicy
 import org.junit.Assert.assertEquals
@@ -78,6 +79,14 @@ class FreeLlmApiAndAutoDetectTest {
         assertTrue(SkyDiveNetworkPolicy.isLocalOrLanHost("my-pc.local"))
         assertFalse(SkyDiveNetworkPolicy.isLocalOrLanHost("api.openai.com"))
         assertFalse(SkyDiveNetworkPolicy.isLocalOrLanHost("8.8.8.8"))
+    }
+
+    @Test
+    fun coordinateSpaceDetectionMatchesFreefallSpec() {
+        assertTrue(LlmClient.usesNorm1000("gemini", "gemini-2.5-flash"))
+        assertTrue(LlmClient.usesNorm1000("openrouter", "qwen/qwen2.5-vl-72b"))
+        assertFalse(LlmClient.usesNorm1000("openai", "gpt-4o"))
+        assertFalse(LlmClient.usesNorm1000("anthropic", "claude-sonnet-4-5"))
     }
 
     @Test

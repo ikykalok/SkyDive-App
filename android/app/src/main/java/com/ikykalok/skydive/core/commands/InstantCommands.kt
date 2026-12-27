@@ -1,9 +1,12 @@
 package com.ikykalok.skydive.core.commands
 
 /**
- * Multi-language Instant Zero-LLM Command Grammar (<25ms) combining Freefall + OpenSky + Valen:
- * Supports English, Hindi/Hinglish, Spanish, French, German, Arabic, Bengali, Chinese,
- * Japanese, Korean, Portuguese, Russian, Italian, Dutch, Polish + Slash commands + Grid + Math!
+ * Multi-language Instant Zero-LLM Command Grammar (<25ms) modeled cleanly after `freefall-main`:
+ * STRICT RULE: InstantCommands MUST ONLY match pure single-intent atomic commands
+ * (e.g. "open youtube", "scroll down", "go back", "stop").
+ * Any compound / multi-step prompt (containing "and", "then", "aur", "phir", "search",
+ * "tab", "play", "type", commas, or >4 words) returns null so 100% goes to the Full
+ * Multi-Step AI Planner!
  */
 class InstantCommands {
     private var lastScroll: Triple<Long, Float, Float>? = null
@@ -13,11 +16,31 @@ class InstantCommands {
         const val NOTCH_PX = 240f
         const val DEFAULT_NOTCHES = 2
 
-        private val politePrefix = Regex("""^(?:please\s+|hey\s+skydive[,\s]+|skydive[,\s]+|can\s+you\s+|could\s+you\s+)+""", RegexOption.IGNORE_CASE)
-        private val scrollRegex = Regex("""^(?:scroll|go|swipe)\s+(up|down|neeche|niche|upar|ooper)(?:\s+(?:by\s+)?(\d{1,2})|\s+(a\s+(?:little\s+)?bit|a\s+little|thoda|more|a\s+lot))?$""", RegexOption.IGNORE_CASE)
-        private val scrollReverseRegex = Regex("""^(neeche|niche|upar|ooper|up|down)\s+(?:scroll|swipe|karo|jao)$""", RegexOption.IGNORE_CASE)
-        private val repeatRegex = Regex("""^(again|once\s+more|one\s+more\s+time|keep\s+scrolling|aur|phir\s+se|a\s+(?:little|tiny)(?:\s+bit)?\s+more|thoda\s+aur)$""", RegexOption.IGNORE_CASE)
-        private val openRegex = Regex("""^(?:open|launch|kholo|start)\s+(.+)$""", RegexOption.IGNORE_CASE)
+        private val politePrefix = Regex(
+            """^(?:please\s+|hey\s+skydive[,\s]+|skydive[,\s]+|can\s+you\s+|could\s+you\s+)+""",
+            RegexOption.IGNORE_CASE
+        )
+
+        // Words/punctuation that indicate a multi-step task -> ALWAYS send to Full AI Planner!
+        private val taskyConnectorRegex = Regex(
+            """\b(?:and|then|after|before|until|while|into|onto|with|for|from|aur|phir|fir|uske\s+baad|par|pe|mein|me|ko|karke|kar\s+ke|search|find|dhundo|khojo|play|chalao|type|likho|send|bhejo|tab|naya|new|check|dekho|batao|weather|score|message|msg|call|email|download|install|order|buy|book|open\s+kar|click|tap|press|select|choose|scroll)\b|[,;!?]|और|फिर|बाद|खोजो|सर्च|टैब|बजाओ|भेजो|लिखो|देखो""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val scrollRegex = Regex(
+            """^(?:scroll|go|swipe)\s+(up|down|neeche|niche|upar|ooper)(?:\s+(?:by\s+)?(\d{1,2})|\s+(a\s+(?:little\s+)?bit|a\s+little|thoda|more|a\s+lot))?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val scrollReverseRegex = Regex(
+            """^(neeche|niche|upar|ooper|up|down)\s+(?:scroll|swipe|karo|jao)$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val repeatRegex = Regex(
+            """^(again|once\s+more|one\s+more\s+time|keep\s+scrolling|aur|phir\s+se|a\s+(?:little|tiny)(?:\s+bit)?\s+more|thoda\s+aur)$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val openRegex = Regex("""^(?:open|launch|start)\s+(.+)$""", RegexOption.IGNORE_CASE)
+        private val openHindiSuffixRegex = Regex("""^(.+?)\s+(?:kholo|khol|open\s+karo|chalao)$""", RegexOption.IGNORE_CASE)
         private val typeRegex = Regex("""^(?:type|write|likho)\s+(.+)$""", RegexOption.IGNORE_CASE)
         private val tapNumberRegex = Regex("""^(?:tap|click|press)\s+(?:number\s+)?#?([1-9]\d?)$""", RegexOption.IGNORE_CASE)
         private val gridRegex = Regex("""^(?:show\s+grid|grid|grid\s+dikhao)\s*([1-9]*)$""", RegexOption.IGNORE_CASE)
@@ -39,6 +62,9 @@ class InstantCommands {
             "উপরে স্ক্রল করো", "прокрути вверх", "scroll omhoog"
         )
     }
+
+    fun looksCompoundOrTasky(input: String): Boolean =
+        taskyConnectorRegex.containsMatchIn(input) || input.count { it == ',' } > 0
 
     fun match(
         input: String,
@@ -66,7 +92,7 @@ class InstantCommands {
 
         if (lower in stopPhrases) return listOf(AgentCommand.Stop("stop"))
 
-        // Recursive 3x3 Aiming Grid commands (Valen-Team/open-skydive)
+        // Recursive 3x3 Aiming Grid commands
         if (lower in setOf("hide grid", "grid off", "grid hatao", "关闭网格", "隐藏网格")) {
             return listOf(AgentCommand.HideGrid("hide grid"))
         }
@@ -93,7 +119,7 @@ class InstantCommands {
             return listOf(AgentCommand.PressElement(num, "press #$num"))
         }
 
-        // System navigation
+        // Atomic System navigation
         if (lower in setOf("go back", "back", "piche jao", "peeche jao", "wapas jao", "atrás", "retour", "zurück")) {
             return listOf(AgentCommand.SystemAction("back", "back"))
         }
@@ -154,30 +180,38 @@ class InstantCommands {
             return listOf(AgentCommand.Scroll(cx, cy, 0f, dy, "scroll $cx $cy 0 $dy"))
         }
 
-        // Center tap / long press
+        // Atomic center tap / long press
         if (lower in setOf("tap", "click")) return listOf(AgentCommand.Tap(cx, cy, "tap $cx $cy"))
         if (lower in setOf("double tap", "double click")) return listOf(AgentCommand.DoubleTap(cx, cy, "double $cx $cy"))
         if (lower in setOf("long press", "hold")) return listOf(AgentCommand.LongPress(cx, cy, "longpress $cx $cy"))
 
-        // Type literal text
-        typeRegex.matchEntire(cleaned)?.let { m ->
-            val text = m.groupValues[1].trim().removeSurrounding("\"")
-            if (text.isNotEmpty()) return listOf(AgentCommand.TypeText(text, "type \"$text\""))
-        }
-
-        // Open app / URL / mailto
-        openRegex.matchEntire(cleaned)?.let { m ->
-            var target = m.groupValues[1].trim().removeSurrounding("\"")
+        // If ANYTHING looks multi-step or tasky -> route directly to Full Multi-Step AI Planner!
+        val withoutLeadingOpen = openRegex.matchEntire(cleaned)?.groupValues?.getOrNull(1)?.trim()
+            ?: openHindiSuffixRegex.matchEntire(cleaned)?.groupValues?.getOrNull(1)?.trim()
+        if (withoutLeadingOpen != null) {
+            if (looksCompoundOrTasky(withoutLeadingOpen)) return null
+            var target = withoutLeadingOpen.removeSurrounding("\"").trim()
+            target = target.replace(Regex("""^(?:the|my)\s+""", RegexOption.IGNORE_CASE), "")
+            target = target.replace(Regex("""\s+(?:app|application)$""", RegexOption.IGNORE_CASE), "").trim()
             if (target.endsWith(".") && !target.endsWith("..")) target = target.dropLast(1).trim()
-            if (Regex("""\b(and|then|to|with|for|aur|phir)\b""", RegexOption.IGNORE_CASE).containsMatchIn(target)) {
-                return null
-            }
+            if (target.isEmpty()) return null
             if (target.startsWith("mailto:", true) || target.startsWith("http://", true) || target.startsWith("https://", true)) {
                 return listOf(AgentCommand.OpenTarget(target, "open \"$target\""))
             }
             if (domainRegex.matches(target)) return listOf(AgentCommand.OpenTarget("https://$target", "open \"https://$target\""))
-            if (target.length in 1..40 && target.split(" ").size <= 4) {
+            if (target.length in 1..40 && target.split(Regex("""\s+""")).size <= 3) {
                 return listOf(AgentCommand.OpenTarget(target, "open \"$target\""))
+            }
+            return null
+        }
+
+        // Atomic "type <text>" ONLY when no multi-step words remain after type (e.g. skip "type X and press send")
+        if (!looksCompoundOrTasky(cleaned)) {
+            typeRegex.matchEntire(cleaned)?.let { m ->
+                val text = m.groupValues[1].trim().removeSurrounding("\"")
+                if (text.isNotEmpty() && text.length <= 60) {
+                    return listOf(AgentCommand.TypeText(text, "type \"$text\""))
+                }
             }
         }
         return null
