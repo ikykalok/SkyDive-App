@@ -4,6 +4,7 @@ import com.ikykalok.skydive.core.config.ExecutionMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -45,9 +46,9 @@ class RemoteBrainClient(
                         put("platform", "android")
                         put("mode", mode.wireName)
                         put("capabilities", buildJsonArray {
-                            put("ax.elements")
-                            put("draw")
-                            put("say.stream")
+                            add("ax.elements")
+                            add("draw")
+                            add("say.stream")
                         })
                     })
                 }
