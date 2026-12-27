@@ -490,6 +490,7 @@ class AgentController(
                     var lastMutatingCmd: AgentCommand? = null
                     var loopBreakHint: String? = null
                     var anyParsedCommand = false
+                    var stopRequested = false
 
                     llmClient.streamCompletion(
                         providerId = activeVendor,
@@ -501,6 +502,7 @@ class AgentController(
                         maxTokens = 600,
                         customHeaders = customHeaders
                     ).collect { delta ->
+                        if (stopRequested) return@collect
                         if (!sawFirst) {
                             sawFirst = true
                             infTotal += (System.currentTimeMillis() - tInf0)
@@ -520,7 +522,9 @@ class AgentController(
                             }
                             if (cmd is AgentCommand.Stop) {
                                 stopActiveRun()
-                                return@launch
+                                stopRequested = true
+                                taskDone = true
+                                break
                             }
                             if (s.loopGuardEnabled && cmd.isMutating && loopGuard.recordAndCheckStuck(cmd.raw, preHash)) {
                                 loopBreakHint = "Action '${cmd.raw}' changed nothing on screen. Look closely at #N elements or try scrolling/pressing Search."
@@ -536,6 +540,7 @@ class AgentController(
                         }
                         actTotal += (System.currentTimeMillis() - td0)
                     }
+                    if (stopRequested) return@launch
 
                     if (!taskDone) {
                         for (cmd in buffer.flush()) {
