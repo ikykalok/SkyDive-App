@@ -45,13 +45,13 @@ jobs:
       version_code: ${{ steps.meta.outputs.version_code }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -121,7 +121,7 @@ jobs:
           fi
 
       - name: Upload release notes body artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes-body
           path: ${{ runner.temp }}/release_body.md
@@ -134,7 +134,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -158,13 +158,13 @@ jobs:
           echo "All 4 permanent signing secrets verified present."
 
       - name: Set up JDK 17 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK (API 35)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install Android SDK Platform 35 & Build Tools 35.0.0
         run: |
@@ -182,7 +182,7 @@ jobs:
           echo "Permanent keystore decoded and verified OK."
 
       - name: Set up Gradle 8.11.1 with caching
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.11.1"
 
@@ -233,7 +233,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/skydive-release.jks"
 
       - name: Upload signed APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: |
@@ -248,10 +248,10 @@ jobs:
     continue-on-error: true
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install Rust toolchain
@@ -266,7 +266,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/linux-dist/${OUT}" -C clients/target/release freefall-linux
           cd "$RUNNER_TEMP/linux-dist"
           sha256sum "${OUT}" > linux.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: ${{ runner.temp }}/linux-dist/*
@@ -279,10 +279,10 @@ jobs:
     continue-on-error: true
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install Rust toolchain
@@ -300,7 +300,7 @@ jobs:
           Compress-Archive -Path "clients\target\release\freefall-windows.exe" -DestinationPath "$dist\$outName" -Force
           $hash = (Get-FileHash "$dist\$outName" -Algorithm SHA256).Hash.ToLower()
           "$hash  $outName" | Set-Content -Path "$dist\windows.sha256" -Encoding ascii
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: ${{ runner.temp }}/windows-dist/*
@@ -313,10 +313,10 @@ jobs:
     continue-on-error: true
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run Python core provider tests
@@ -329,7 +329,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/macos-dist/${OUT}" -C app/.build/release FreefallApp
           cd "$RUNNER_TEMP/macos-dist"
           shasum -a 256 "${OUT}" > macos.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: ${{ runner.temp }}/macos-dist/*
@@ -349,7 +349,7 @@ jobs:
       contents: write
     steps:
       - name: Download all built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/all-artifacts
 
