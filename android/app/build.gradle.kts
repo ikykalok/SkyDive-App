@@ -167,6 +167,8 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
     implementation(libs.okhttp.sse)
+    implementation(libs.mlkit.text.latin)
+    implementation(libs.mlkit.text.devanagari)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

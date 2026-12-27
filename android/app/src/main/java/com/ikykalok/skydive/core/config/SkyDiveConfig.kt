@@ -3,7 +3,10 @@ package com.ikykalok.skydive.core.config
 import kotlinx.serialization.Serializable
 
 /**
- * SkyDive v1.0.1 Execution Modes (Auto, Drive, Guide, Watch from DeskDive/OpenSky).
+ * SkyDive v1.0.2 Execution Modes.
+ * ALL 4 primary modes (Auto, Drive, Guide, Dry-run) are directly selectable with 1 tap
+ * from BOTH the Home Screen and the Top Floating HUD — zero Settings lockouts!
+ * Watch is available as an additional quick passive monitor pill / /watch command.
  */
 @Serializable
 enum class ExecutionMode(
@@ -13,24 +16,66 @@ enum class ExecutionMode(
 ) {
     AUTO(
         title = "Auto",
-        shortDescription = "Smart tap/type via Accessibility with gesture fallback.",
+        shortDescription = "Direct Accessibility control with automatic gesture fallback.",
         wireName = "background"
     ),
     DRIVE(
         title = "Drive",
-        shortDescription = "Visible arrow glides and performs touch gestures.",
+        shortDescription = "Full autonomous control with gliding arrow & real gestures.",
         wireName = "drive"
     ),
     GUIDE(
         title = "Guide",
-        shortDescription = "Points and draws on screen only — never clicks.",
+        shortDescription = "Highlights & explains targets only — never clicks or types.",
         wireName = "guide"
+    ),
+    DRY_RUN(
+        title = "Dry-run",
+        shortDescription = "Previews arrow targets safely without touching the screen.",
+        wireName = "dry_run"
     ),
     WATCH(
         title = "Watch",
-        shortDescription = "Passively monitors screen and alerts when ready.",
+        shortDescription = "Passively monitors the screen and alerts when condition matches.",
         wireName = "watch"
-    )
+    );
+
+    companion object {
+        /** The 4 primary modes displayed in the unified 1-tap switcher on Home & HUD. */
+        val primaryModes: List<ExecutionMode> = listOf(DRIVE, AUTO, GUIDE, DRY_RUN)
+    }
+}
+
+/**
+ * Three approval tiers (ported from Valen-Team/open-skydive).
+ * TURBO is strictly session-only and ALWAYS resets to SMART on Stop or app restart.
+ * The Hard Safety Floor applies across ALL 3 tiers and cannot be disabled.
+ */
+@Serializable
+enum class ApprovalTier(val title: String, val description: String) {
+    ASK_EVERY_TIME("Ask every time", "Previews target & asks before every tap or type."),
+    SMART("Smart", "Runs low-risk steps automatically; asks before risky actions."),
+    TURBO("Turbo (Session)", "Faster multi-step runs; resets to Smart on Stop/restart.")
+}
+
+@Serializable
+enum class VerificationMode(val title: String, val description: String) {
+    SINGLE("Single (Fast)", "Lowest latency (~1s/step) with direct execution."),
+    DUAL("Verified (Dual)", "Checks target + screen change after every step.")
+}
+
+@Serializable
+enum class AppPrivacyRule(val label: String) {
+    ALLOW("Allow"),
+    OBSERVE_ONLY("Observe Only"),
+    EXCLUDE("Exclude")
+}
+
+@Serializable
+enum class CapsuleSize(val label: String) {
+    COMPACT("Compact"),
+    STANDARD("Standard"),
+    EXPANDED("Expanded")
 }
 
 @Serializable
@@ -45,8 +90,29 @@ enum class SttEngine(val id: String, val label: String) {
     ON_DEVICE("on-device", "On-Device (Android)"),
     OPENAI("openai:gpt-4o-mini-transcribe", "OpenAI Transcribe"),
     GROQ("groq:whisper-large-v3-turbo", "Groq Whisper Turbo"),
-    GEMINI("gemini:gemini-2.5-flash", "Gemini Audio")
+    GEMINI("gemini:gemini-2.5-flash", "Gemini Audio"),
+    CUSTOM("custom:whisper", "Custom OpenAI-Compatible")
 }
+
+@Serializable
+enum class SttMode(val label: String, val description: String) {
+    AUTO("Auto (Smart Fallback)", "On-device first; auto-falls back to Cloud STT if needed."),
+    ON_DEVICE("On-Device Only", "Live partial words using Android SpeechRecognizer."),
+    CLOUD("Cloud STT", "Records 16kHz WAV and transcribes via connected AI."),
+    OFFLINE_PACK("Offline Pack", "Uses downloaded SHA-256 verified speech pack.")
+}
+
+@Serializable
+data class CustomProviderConfig(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val protocol: String = "openai", // "openai" or "anthropic"
+    val defaultModel: String = "auto:smart",
+    val availableModels: List<String> = emptyList(),
+    val lastLatencyMs: Long = 0L,
+    val customHeaders: Map<String, String> = emptyMap()
+)
 
 @Serializable
 data class WorkflowStep(
@@ -70,7 +136,7 @@ data class VoiceMacro(
 
 @Serializable
 data class SkyDiveSettings(
-    // API Connection (auto-populated by 1-Box Connect!)
+    // API Connection (auto-populated by 1-Box Connect or Custom Provider!)
     val apiConnected: Boolean = false,
     val providerId: String = "",
     val providerDisplayName: String = "",
@@ -81,18 +147,30 @@ data class SkyDiveSettings(
     val lastLatencyMs: Long = 0L,
     val availableModels: List<String> = emptyList(),
 
-    // Modes, Pointer & Execution
-    val defaultMode: ExecutionMode = ExecutionMode.AUTO,
+    // Custom AI Providers CRUD list (keys stored strictly in SecureKeyStore!)
+    val customProviders: List<CustomProviderConfig> = emptyList(),
+    val activeCustomProviderId: String = "",
+
+    // Modes, Pointer, Grid & Verification (ALL 4 primary modes unlocked by default!)
+    val defaultMode: ExecutionMode = ExecutionMode.DRIVE,
     val showPointerArrow: Boolean = true,
+    val showSkywingCompanion: Boolean = true,
+    val showGridShortcut: Boolean = true,
+    val hudCapsuleSize: CapsuleSize = CapsuleSize.STANDARD,
     val pacing: ControlPacing = ControlPacing.BALANCED,
-    val maxStepsPerTask: Int = 15,
+    val maxStepsPerTask: Int = 18,
     val loopGuardEnabled: Boolean = true,
+    val checkEachStep: Boolean = true,
+    val verificationMode: VerificationMode = VerificationMode.DUAL,
+    val useOcrFallback: Boolean = true,
     val instantCommandsEnabled: Boolean = true,
     val showNumberedControlsShortcut: Boolean = true,
 
     // Voice & Language
+    val sttMode: SttMode = SttMode.AUTO,
     val sttEngine: SttEngine = SttEngine.ON_DEVICE,
     val sttLanguage: String = "auto",
+    val wideEndpointing: Boolean = true,
     val spokenReplies: Boolean = false,
     val sayStopEnabled: Boolean = true,
     val autoMuteInSettings: Boolean = true,
@@ -103,7 +181,8 @@ data class SkyDiveSettings(
     val hapticsEnabled: Boolean = true,
     val reducedMotion: Boolean = false,
 
-    // Safety & Privacy (payments, logins, OTPs & signatures ALWAYS ask!)
+    // Safety, Approval Tiers & Per-App Privacy
+    val approvalTier: ApprovalTier = ApprovalTier.SMART,
     val disclosureAccepted: Boolean = true,
     val confirmSend: Boolean = true,
     val confirmDelete: Boolean = true,
@@ -112,16 +191,19 @@ data class SkyDiveSettings(
     val privateModeEnabled: Boolean = false,
     val privateAppPackage: String = "",
     val hidePasswordsAndManagers: Boolean = true,
+    val appPrivacyRules: Map<String, AppPrivacyRule> = emptyMap(),
+    val appNotes: Map<String, String> = emptyMap(),
 
     // Capture Tuning
-    val jpegQuality: Int = 68,
+    val jpegQuality: Int = 70,
     val frameDiffThreshold: Float = 1.5f,
 
-    // OpenSky Workflows & Macros
+    // Workflows & Macros
     val voiceMacros: List<VoiceMacro> = listOf(
         VoiceMacro("morning brief", "Summarize what is visible on my screen"),
         VoiceMacro("quick scroll", "scroll down 3"),
-        VoiceMacro("show buttons", "show numbers")
+        VoiceMacro("show buttons", "show numbers"),
+        VoiceMacro("aim grid", "show grid")
     ),
     val savedWorkflows: List<SavedWorkflow> = listOf(
         SavedWorkflow(
@@ -147,7 +229,7 @@ object SkyDiveLanguages {
         SupportedLanguage("es", "Spanish"),
         SupportedLanguage("fr", "French"),
         SupportedLanguage("de", "German"),
-        SupportedLanguage("pt", "Portuguese"),
+        SupportedLanguage("pt-BR", "Portuguese (BR)"),
         SupportedLanguage("it", "Italian"),
         SupportedLanguage("nl", "Dutch"),
         SupportedLanguage("ru", "Russian"),

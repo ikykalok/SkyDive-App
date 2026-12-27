@@ -133,7 +133,7 @@ object ApiAutoDetector {
             }
             return "openai-compatible"
         }
-        val key = apiKey.trim()
+        val key = apiKey.replace("\n", "").replace("\r", "").trim()
         if (key.isEmpty()) return null
         return prefixMap.firstOrNull { key.startsWith(it.first) }?.second
     }
@@ -184,7 +184,7 @@ object ApiAutoDetector {
         apiKey: String,
         baseUrl: String = ""
     ): DetectionResult = withContext(Dispatchers.IO) {
-        val key = apiKey.trim()
+        val key = apiKey.replace("\n", "").replace("\r", "").trim()
         val url = normalizeUrl(baseUrl)
         val hint = detectHint(key, url)
 
@@ -308,13 +308,36 @@ object ApiAutoDetector {
         }
 
         val (bestModel, visionOk) = pickBestModel(spec.id, models, spec.defaultPlanner)
-        // Quick live ping check ("Reply OK") when not inside parallel ambiguous sweep
+        var verifiedModel = bestModel
+        var verifiedVision = visionOk
+
+        // Quick live ping check ("OK") — if top model returns 404/400, automatically try next candidate!
         if (!quickProbe) {
-            val pingOk = runTinyCompletionPing(client, spec, url, apiKey, bestModel)
-            if (!pingOk.first && pingOk.second.contains("401")) {
+            val candidates = (listOf(bestModel) + models.filterNot {
+                it == bestModel || it.lowercase().contains("embed") || it.lowercase().contains("whisper") || it.lowercase().contains("tts")
+            }.take(3)).distinct()
+            var anyVerified = false
+            var lastReason = ""
+            for (cand in candidates) {
+                val ping = runTinyCompletionPing(client, spec, url, apiKey, cand)
+                if (ping.first) {
+                    verifiedModel = cand
+                    verifiedVision = supportsVisionHeuristic(spec.id, cand)
+                    anyVerified = true
+                    break
+                }
+                lastReason = ping.second
+                if (ping.second.contains("401") || ping.second.contains("403")) {
+                    return DetectionResult(
+                        ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
+                        error = "Key rejected during live test (${ping.second})."
+                    )
+                }
+            }
+            if (!anyVerified && lastReason.contains("429")) {
                 return DetectionResult(
                     ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
-                    error = "Key rejected during live test (401)."
+                    error = "Valid ${spec.displayName} key, but rate-limited during test ($lastReason)."
                 )
             }
         }
@@ -325,12 +348,12 @@ object ApiAutoDetector {
             providerId = spec.id,
             displayName = spec.displayName,
             baseUrl = url,
-            modelId = bestModel,
-            plannerSpec = "${spec.id}:$bestModel",
-            supportsVision = visionOk,
+            modelId = verifiedModel,
+            plannerSpec = "${spec.id}:$verifiedModel",
+            supportsVision = verifiedVision,
             latencyMs = ms,
-            availableModels = models.take(120),
-            message = if (visionOk) "Vision + Accessibility ready" else "Accessibility Fast Mode ready"
+            availableModels = models.take(150),
+            message = if (verifiedVision) "Vision + Accessibility ready" else "Accessibility Fast Mode ready"
         )
     }
 

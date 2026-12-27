@@ -53,7 +53,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Compute version, monotonic versionCode (>1000005), and release notes
+      - name: Compute version, monotonic versionCode (>1000107), and release notes
         id: meta
         env:
           BUMP_MODE: ${{ inputs.bump || 'auto' }}
@@ -61,7 +61,7 @@ jobs:
         run: |
           git fetch --tags --force
           VER="$(cat VERSION 2>/dev/null | tr -d '[:space:]' | sed 's/^v//')"
-          [ -n "$VER" ] || VER="1.0.1"
+          [ -n "$VER" ] || VER="1.0.2"
 
           bump_semver() {
             local v="$1" mode="$2"
@@ -86,10 +86,10 @@ jobs:
           fi
 
           IFS='.' read -r MAJ MIN PAT <<< "$VER"
-          # Mathematically guaranteed strictly greater than v1.0.0's versionCode (1000005)
+          # Mathematically guaranteed strictly greater than v1.0.1's versionCode (1000107)
           VCODE=$(( MAJ * 1000000 + MIN * 10000 + PAT * 100 + RUN_NUMBER ))
-          if [ "$VCODE" -le 1000005 ]; then
-            VCODE=$(( 1000100 + RUN_NUMBER ))
+          if [ "$VCODE" -le 1000107 ]; then
+            VCODE=$(( 1000200 + RUN_NUMBER ))
           fi
 
           echo "$VER" > VERSION

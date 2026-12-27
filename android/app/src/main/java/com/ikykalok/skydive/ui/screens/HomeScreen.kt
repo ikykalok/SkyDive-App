@@ -60,13 +60,11 @@ import com.ikykalok.skydive.ui.theme.SkyDiveColors
 import kotlinx.coroutines.launch
 
 /**
- * SkyDive v1.0.1 Ultra-Simple Warm Stationery Home Screen:
- * - Inline 1-Box "Paste your API key" + Connect button (ZERO Base URL clutter!)
- * - Big Hero Start SkyDive / Stop SkyDive capsule
- * - Ask/type task bar + Mic trigger
- * - 4 Modes: Auto / Drive / Guide / Watch
- * - Missing-permissions-only Readiness banner with 1-tap Fix
- * - Seamless In-App Update banner (zero uninstall over v1.0.0!)
+ * SkyDive v1.0.2 Warm Stationery Home Screen (DESIGN.md Light Theme ONLY):
+ * - ALL 4 primary modes (Drive, Auto, Guide, Dry-run) unlocked & 1-tap selectable directly here!
+ * - Quick Watch pill + # Numbers & Grid tools right at your fingertips.
+ * - Clean 1-box "Paste your API key" -> Connect (ZERO Base URL clutter).
+ * - Seamless in-app zero-uninstall updater banner.
  */
 @Composable
 fun HomeScreen(
@@ -86,6 +84,7 @@ fun HomeScreen(
     var showKey by remember { mutableStateOf(false) }
     var connecting by remember { mutableStateOf(false) }
     var connectResult by remember { mutableStateOf<DetectionResult?>(null) }
+    // User draft stays completely untouched by voice UI status updates!
     var taskText by remember { mutableStateOf("") }
 
     val axOk = SkyDiveAccessibilityService.instance != null
@@ -146,7 +145,7 @@ fun HomeScreen(
             StationeryCard(borderColor = SkyDiveColors.AccentTeal) {
                 Text("Connect Any AI API", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Paste any key (Google Gemini, NVIDIA, Anthropic, OpenAI, DeepSeek, xAI, OpenRouter, Groq & more). SkyDive detects & verifies it automatically.",
+                    "Paste any key (Gemini, NVIDIA, Anthropic, OpenAI, DeepSeek, xAI, OpenRouter, Groq & more). Custom/local servers are inside Settings.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -191,7 +190,8 @@ fun HomeScreen(
                                         plannerSpec = res.plannerSpec,
                                         modelSupportsVision = res.supportsVision,
                                         lastLatencyMs = res.latencyMs,
-                                        availableModels = res.availableModels
+                                        availableModels = res.availableModels,
+                                        activeCustomProviderId = ""
                                     )
                                 }
                                 apiKeyInput = ""
@@ -211,19 +211,19 @@ fun HomeScreen(
             }
         }
 
-        // Missing-Permissions-Only Readiness Banner (hides cleanly when all green!)
+        // Missing-Permissions-Only Readiness Banner
         if (!axOk || !overlayOk) {
             StationeryCard(containerColor = SkyDiveColors.Blush.copy(alpha = 0.45f)) {
                 Text("Quick permissions needed", style = MaterialTheme.typography.titleMedium)
                 if (!axOk) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Accessibility Control (for tapping & typing)", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
+                        Text("Accessibility Control (taps, typing & paste)", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
                         CapsuleGhostButton("Fix", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } })
                     }
                 }
                 if (!overlayOk) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Floating HUD & Navigation Arrow", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
+                        Text("Floating Capsule HUD & Navigation Arrow", fontSize = 12.5.sp, color = SkyDiveColors.Ink, modifier = Modifier.weight(1f))
                         CapsuleGhostButton("Fix", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) } })
                     }
                 }
@@ -235,15 +235,28 @@ fun HomeScreen(
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (uiState.isRunning || voiceState.listening || TopHudOverlayService.isRunning) uiState.statusText else "Ready",
+                        text = when {
+                            voiceState.transcribing -> "Transcribing…"
+                            voiceState.listening -> voiceState.partialTranscript.ifBlank { "Listening…" }
+                            uiState.isRunning || TopHudOverlayService.isRunning -> uiState.statusText
+                            else -> "Ready • ${uiState.activeMode.title} Mode"
+                        },
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = if (settings.apiConnected) "${settings.providerDisplayName} • ${settings.modelId}" else "Connect an API above to start",
+                        text = buildString {
+                            if (settings.apiConnected) append("${settings.providerDisplayName} • ${settings.modelId}")
+                            else append("Connect an API above to start")
+                            append(" • Safety: ${settings.approvalTier.title}")
+                        },
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 WaveformBars(active = voiceState.listening || uiState.phase == HudPhase.ACTING, rms = voiceState.rmsLevel)
+            }
+
+            if (voiceState.statusNote.isNotBlank() && !voiceState.listening && !uiState.isRunning) {
+                Text(voiceState.statusNote, fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
             }
 
             val active = uiState.isRunning || voiceState.listening
@@ -274,7 +287,7 @@ fun HomeScreen(
                 OutlinedTextField(
                     value = taskText,
                     onValueChange = { taskText = it },
-                    label = { Text("Ask or type a task…") },
+                    label = { Text("Ask, type, or /slash command…") },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -295,6 +308,21 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+
+            // Instant tool chips
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CapsuleGhostButton("# Numbers", onClick = {
+                    app.agentController.startSessionHud()
+                    app.agentController.toggleNumberedControls()
+                })
+                CapsuleGhostButton("⊞ Grid", onClick = {
+                    app.agentController.startSessionHud()
+                    app.agentController.toggleGrid()
+                })
+                CapsuleGhostButton("Watch", onClick = {
+                    app.agentController.setMode(ExecutionMode.WATCH)
+                })
+            }
         }
 
         // Inline Live Response Card
@@ -307,21 +335,26 @@ fun HomeScreen(
                     Text(uiState.errorText!!, color = SkyDiveColors.ErrorCrimson, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 } else {
                     if (uiState.streamingResponse.isNotBlank()) Text(uiState.streamingResponse, color = SkyDiveColors.Ink, fontSize = 13.5.sp)
-                    uiState.recentSteps.takeLast(4).forEach { step -> Text("• $step", color = SkyDiveColors.CardSoftInk, fontSize = 12.sp) }
+                    uiState.recentSteps.takeLast(5).forEach { step -> Text("• $step", color = SkyDiveColors.CardSoftInk, fontSize = 12.sp) }
                 }
             }
         }
 
-        // Simple 4-Mode Selector Chips (Auto / Drive / Guide / Watch)
-        Text("Mode", style = MaterialTheme.typography.titleMedium)
+        // Unified 1-Tap 4-Mode Switcher (ZERO Settings lockouts!)
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Mode (1-Tap Instant Switch)", style = MaterialTheme.typography.titleMedium)
+            if (uiState.activeMode == ExecutionMode.WATCH) {
+                StatusPill("Watch Active", ok = true, onClick = { app.agentController.setMode(ExecutionMode.DRIVE) })
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeSelectorCard(ExecutionMode.AUTO.title, ExecutionMode.AUTO.shortDescription, uiState.activeMode == ExecutionMode.AUTO, true, { app.agentController.setMode(ExecutionMode.AUTO) }, Modifier.weight(1f))
                 ModeSelectorCard(ExecutionMode.DRIVE.title, ExecutionMode.DRIVE.shortDescription, uiState.activeMode == ExecutionMode.DRIVE, true, { app.agentController.setMode(ExecutionMode.DRIVE) }, Modifier.weight(1f))
+                ModeSelectorCard(ExecutionMode.AUTO.title, ExecutionMode.AUTO.shortDescription, uiState.activeMode == ExecutionMode.AUTO, true, { app.agentController.setMode(ExecutionMode.AUTO) }, Modifier.weight(1f))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ModeSelectorCard(ExecutionMode.GUIDE.title, ExecutionMode.GUIDE.shortDescription, uiState.activeMode == ExecutionMode.GUIDE, true, { app.agentController.setMode(ExecutionMode.GUIDE) }, Modifier.weight(1f))
-                ModeSelectorCard(ExecutionMode.WATCH.title, ExecutionMode.WATCH.shortDescription, uiState.activeMode == ExecutionMode.WATCH, true, { app.agentController.setMode(ExecutionMode.WATCH) }, Modifier.weight(1f))
+                ModeSelectorCard(ExecutionMode.DRY_RUN.title, ExecutionMode.DRY_RUN.shortDescription, uiState.activeMode == ExecutionMode.DRY_RUN, true, { app.agentController.setMode(ExecutionMode.DRY_RUN) }, Modifier.weight(1f))
             }
         }
 
@@ -334,7 +367,7 @@ fun HomeScreen(
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(entry.prompt, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = SkyDiveColors.Ink)
-                            Text("${entry.status} • ${entry.clocks.feedbackMs.coerceAtLeast(entry.clocks.dispatchMs)}ms", fontSize = 11.sp, color = SkyDiveColors.SoftInk)
+                            Text("${entry.status} • ${entry.mode} • ${entry.clocks.feedbackMs.coerceAtLeast(entry.clocks.dispatchMs)}ms", fontSize = 11.sp, color = SkyDiveColors.SoftInk)
                         }
                         CapsuleGhostButton("Replay", onClick = { app.agentController.runPrompt(entry.prompt) })
                     }

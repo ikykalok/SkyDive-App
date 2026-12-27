@@ -42,12 +42,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ikykalok.skydive.BuildConfig
 import com.ikykalok.skydive.SkyDiveApplication
+import com.ikykalok.skydive.core.config.AppPrivacyRule
+import com.ikykalok.skydive.core.config.ApprovalTier
+import com.ikykalok.skydive.core.config.CapsuleSize
 import com.ikykalok.skydive.core.config.ControlPacing
+import com.ikykalok.skydive.core.config.CustomProviderConfig
 import com.ikykalok.skydive.core.config.ExecutionMode
+import com.ikykalok.skydive.core.config.SttMode
+import com.ikykalok.skydive.core.config.VerificationMode
 import com.ikykalok.skydive.core.config.VoiceMacro
 import com.ikykalok.skydive.core.providers.ApiAutoDetector
 import com.ikykalok.skydive.core.providers.DetectionResult
 import com.ikykalok.skydive.core.storage.CrashLogger
+import com.ikykalok.skydive.core.storage.JsonlTraceLogger
 import com.ikykalok.skydive.core.update.UpdateState
 import com.ikykalok.skydive.platform.doctor.DoctorCheck
 import com.ikykalok.skydive.platform.doctor.SkyDiveDoctor
@@ -57,9 +64,17 @@ import com.ikykalok.skydive.ui.components.StationeryCard
 import com.ikykalok.skydive.ui.components.StatusPill
 import com.ikykalok.skydive.ui.theme.SkyDiveColors
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /**
- * Clean 7-Card Organized Settings (SkyDive v1.0.1 — DESIGN.md Warm Light Theme).
+ * Organized 7-Category Settings Screen (SkyDive v1.0.2 — DESIGN.md Warm Light Theme):
+ * 1. API Connection (1-Box Universal Connect + Dedicated Custom AI Provider Manager)
+ * 2. Pointer, HUD & Verification (Skywing, Grid, Single/Dual, Check Each Step, ML Kit OCR)
+ * 3. Voice & Language (Multi-engine STT, Wide Endpointing, Spoken Replies, 15+ Languages)
+ * 4. Safety, Approval Tiers & Per-App Privacy Rules (Allow / Observe Only / Exclude + App Memory)
+ * 5. Workflows & Voice Macros
+ * 6. Diagnostics, readiness.json, JSONL Run Traces & Crash Log Viewer
+ * 7. Key-Free Backup & Seamless Zero-Uninstall Updates
  */
 @Composable
 fun SettingsScreen(
@@ -73,12 +88,29 @@ fun SettingsScreen(
     val updateState by app.appUpdater.state.collectAsState()
 
     var apiKeyInput by remember { mutableStateOf("") }
-    var showAdvancedLocal by remember { mutableStateOf(false) }
-    var localBaseUrl by remember { mutableStateOf("http://127.0.0.1:31415/v1") }
     var connecting by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<DetectionResult?>(null) }
+
+    // Custom AI Provider CRUD state
+    var showCustomDrawer by remember { mutableStateOf(false) }
+    var customName by remember { mutableStateOf("FreeLLMAPI") }
+    var customUrl by remember { mutableStateOf("http://127.0.0.1:31415/v1") }
+    var customKey by remember { mutableStateOf("") }
+    var customProtocol by remember { mutableStateOf("openai") }
+    var customStatus by remember { mutableStateOf("") }
+
+    // Privacy & App Memory state
+    var rulePkg by remember { mutableStateOf("") }
+    var ruleMode by remember { mutableStateOf(AppPrivacyRule.EXCLUDE) }
+    var notePkg by remember { mutableStateOf("") }
+    var noteBody by remember { mutableStateOf("") }
+
+    // Macros & Diagnostics state
     var doctorResults by remember { mutableStateOf<List<DoctorCheck>>(emptyList()) }
+    var readinessText by remember { mutableStateOf("") }
+    var tracePreview by remember { mutableStateOf("") }
     var crashText by remember { mutableStateOf(CrashLogger.readLast(context)) }
+    var backupStatus by remember { mutableStateOf("") }
     var newMacroPhrase by remember { mutableStateOf("") }
     var newMacroAction by remember { mutableStateOf("") }
 
@@ -97,7 +129,7 @@ fun SettingsScreen(
             Text("Settings", style = MaterialTheme.typography.headlineMedium)
         }
 
-        // 1. API Connection (1-Box Universal Connect + collapsed Local Server drawer)
+        // 1. API Connection + Custom AI Provider CRUD Manager
         StationeryCard {
             Text("1. API Connection", style = MaterialTheme.typography.titleMedium)
             if (settings.apiConnected) {
@@ -118,16 +150,15 @@ fun SettingsScreen(
             )
             CapsulePrimaryButton(
                 text = if (connecting) "Connecting…" else "Connect",
-                enabled = !connecting && (apiKeyInput.isNotBlank() || showAdvancedLocal),
+                enabled = !connecting && apiKeyInput.isNotBlank(),
                 onClick = {
                     connecting = true
                     scope.launch {
-                        val url = if (showAdvancedLocal) localBaseUrl else ""
-                        val res = ApiAutoDetector.detectAndTest(app.agentController.llmClient.httpClient, apiKeyInput, url)
+                        val res = ApiAutoDetector.detectAndTest(app.agentController.llmClient.httpClient, apiKeyInput)
                         testResult = res
                         connecting = false
                         if (res.ok) {
-                            if (apiKeyInput.isNotBlank()) app.keyStore.saveApiKey(res.providerId, apiKeyInput.trim())
+                            app.keyStore.saveApiKey(res.providerId, apiKeyInput.trim())
                             app.agentController.updateSettings {
                                 it.copy(
                                     apiConnected = true,
@@ -138,7 +169,8 @@ fun SettingsScreen(
                                     plannerSpec = res.plannerSpec,
                                     modelSupportsVision = res.supportsVision,
                                     lastLatencyMs = res.latencyMs,
-                                    availableModels = res.availableModels
+                                    availableModels = res.availableModels,
+                                    activeCustomProviderId = ""
                                 )
                             }
                             apiKeyInput = ""
@@ -150,29 +182,122 @@ fun SettingsScreen(
             testResult?.let { res ->
                 Text(res.summaryBadge(), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (res.ok) SkyDiveColors.AccentTeal else SkyDiveColors.ErrorCrimson)
             }
-            TextButton(onClick = { showAdvancedLocal = !showAdvancedLocal }) {
-                Text(if (showAdvancedLocal) "Hide local server options" else "Advanced: Connect a local server (FreeLLMAPI / Ollama)")
-            }
-            if (showAdvancedLocal) {
-                OutlinedTextField(value = localBaseUrl, onValueChange = { localBaseUrl = it }, label = { Text("Local Server URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CapsuleGhostButton("FreeLLMAPI", onClick = { localBaseUrl = "http://127.0.0.1:31415/v1" })
-                    CapsuleGhostButton("Ollama", onClick = { localBaseUrl = "http://127.0.0.1:11434/v1" })
+
+            // Saved Custom Providers quick switcher
+            if (settings.customProviders.isNotEmpty()) {
+                Text("Saved Custom Providers:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.Ink)
+                settings.customProviders.forEach { cp ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${cp.name} • ${cp.defaultModel} (${cp.lastLatencyMs}ms)", fontSize = 11.5.sp, color = SkyDiveColors.SoftInk, modifier = Modifier.weight(1f))
+                        CapsuleGhostButton("Use", onClick = {
+                            app.agentController.updateSettings {
+                                it.copy(
+                                    apiConnected = true,
+                                    providerId = if (cp.protocol == "anthropic") "anthropic-compatible" else if (cp.baseUrl.contains("31415")) "freellmapi" else "openai-compatible",
+                                    providerDisplayName = cp.name,
+                                    baseUrl = cp.baseUrl,
+                                    modelId = cp.defaultModel,
+                                    plannerSpec = "${if (cp.baseUrl.contains("31415")) "freellmapi" else "openai-compatible"}:${cp.defaultModel}",
+                                    lastLatencyMs = cp.lastLatencyMs,
+                                    availableModels = cp.availableModels,
+                                    activeCustomProviderId = cp.id
+                                )
+                            }
+                        })
+                    }
                 }
+            }
+
+            TextButton(onClick = { showCustomDrawer = !showCustomDrawer }) {
+                Text(if (showCustomDrawer) "Hide Custom AI Provider" else "Custom AI Provider (FreeLLMAPI / Ollama / OpenAI / Anthropic Compatible)")
+            }
+            if (showCustomDrawer) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CapsuleGhostButton("FreeLLMAPI", onClick = { customName = "FreeLLMAPI"; customUrl = "http://127.0.0.1:31415/v1"; customProtocol = "openai" })
+                    CapsuleGhostButton("Ollama", onClick = { customName = "Ollama"; customUrl = "http://127.0.0.1:11434/v1"; customProtocol = "openai" })
+                    CapsuleGhostButton("LM Studio", onClick = { customName = "LM Studio"; customUrl = "http://127.0.0.1:1234/v1"; customProtocol = "openai" })
+                }
+                OutlinedTextField(value = customName, onValueChange = { customName = it }, label = { Text("Provider Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = customUrl, onValueChange = { customUrl = it }, label = { Text("Base URL (HTTP local/LAN or HTTPS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = customKey, onValueChange = { customKey = it }, label = { Text("API Key (optional; short keys like 'api' work)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CapsuleGhostButton(if (customProtocol == "openai") "OpenAI Format ✓" else "OpenAI Format", onClick = { customProtocol = "openai" })
+                    CapsuleGhostButton(if (customProtocol == "anthropic") "Anthropic Format ✓" else "Anthropic Format", onClick = { customProtocol = "anthropic" })
+                }
+                CapsulePrimaryButton("Fetch Models & Save Provider", onClick = {
+                    scope.launch {
+                        customStatus = "Probing $customUrl…"
+                        val res = ApiAutoDetector.detectAndTest(app.agentController.llmClient.httpClient, customKey, customUrl)
+                        if (res.ok) {
+                            val id = UUID.randomUUID().toString().take(8)
+                            if (customKey.isNotBlank()) app.keyStore.saveApiKey("custom_$id", customKey.trim())
+                            val entry = CustomProviderConfig(
+                                id = id,
+                                name = customName.trim().ifBlank { res.displayName },
+                                baseUrl = res.baseUrl,
+                                protocol = customProtocol,
+                                defaultModel = res.modelId,
+                                availableModels = res.availableModels,
+                                lastLatencyMs = res.latencyMs
+                            )
+                            app.agentController.updateSettings {
+                                it.copy(
+                                    customProviders = it.customProviders + entry,
+                                    activeCustomProviderId = id,
+                                    apiConnected = true,
+                                    providerId = res.providerId,
+                                    providerDisplayName = entry.name,
+                                    baseUrl = entry.baseUrl,
+                                    modelId = entry.defaultModel,
+                                    plannerSpec = res.plannerSpec,
+                                    modelSupportsVision = res.supportsVision,
+                                    lastLatencyMs = res.latencyMs,
+                                    availableModels = res.availableModels
+                                )
+                            }
+                            customStatus = "✓ Saved & connected: ${entry.name} (${res.modelId}, ${res.latencyMs}ms)"
+                            customKey = ""
+                        } else {
+                            customStatus = "✗ ${res.error}"
+                        }
+                    }
+                }, modifier = Modifier.fillMaxWidth())
+                if (customStatus.isNotBlank()) Text(customStatus, fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
             }
         }
 
-        // 2. Pointer & Actions
+        // 2. Pointer, Companion, Grid & Verification
         StationeryCard {
-            Text("2. Pointer & Actions", style = MaterialTheme.typography.titleMedium)
-            SettingSwitchRow("Show Animated Navigation Arrow", "Glides visibly to every button before tapping.", settings.showPointerArrow) { c ->
+            Text("2. Pointer, HUD & Verification", style = MaterialTheme.typography.titleMedium)
+            SettingSwitchRow("Show Animated Navigation Arrow", "Glides visibly before every tap or scroll.", settings.showPointerArrow) { c ->
                 app.agentController.updateSettings { it.copy(showPointerArrow = c) }
             }
-            SettingSwitchRow("Repeat-Action Loop Guard", "Breaks stuck loops automatically if screen doesn't change.", settings.loopGuardEnabled) { c ->
+            SettingSwitchRow("Show Skywing Companion Badge", "Animated wing companion reacting across 7 live states.", settings.showSkywingCompanion) { c ->
+                app.agentController.updateSettings { it.copy(showSkywingCompanion = c) }
+            }
+            SettingSwitchRow("Show Recursive 3×3 Grid Button", "Pixel-precise aiming for unlabeled canvas/WebView apps.", settings.showGridShortcut) { c ->
+                app.agentController.updateSettings { it.copy(showGridShortcut = c) }
+            }
+            SettingSwitchRow("Check Each Step (check_steps)", "Verifies screen changed after actions; auto-retries with gesture tap.", settings.checkEachStep) { c ->
+                app.agentController.updateSettings { it.copy(checkEachStep = c) }
+            }
+            SettingSwitchRow("On-Device ML Kit OCR Fallback", "Reads Latin & Hindi/Devanagari labels missed by Accessibility.", settings.useOcrFallback) { c ->
+                app.agentController.updateSettings { it.copy(useOcrFallback = c) }
+            }
+            SettingSwitchRow("Repeat-Action Loop Guard", "Stops stuck loops when the screen doesn't change.", settings.loopGuardEnabled) { c ->
                 app.agentController.updateSettings { it.copy(loopGuardEnabled = c) }
             }
-            SettingSwitchRow("Instant Local Commands (<25ms)", "Scroll, back, home, open app, tap #N without API calls.", settings.instantCommandsEnabled) { c ->
-                app.agentController.updateSettings { it.copy(instantCommandsEnabled = c) }
+            Text("Verification: ${settings.verificationMode.title}", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VerificationMode.entries.forEach { vm ->
+                    CapsuleGhostButton(vm.title, onClick = { app.agentController.updateSettings { it.copy(verificationMode = vm) } })
+                }
+            }
+            Text("Capsule Size: ${settings.hudCapsuleSize.label}", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CapsuleSize.entries.forEach { cs ->
+                    CapsuleGhostButton(cs.label, onClick = { app.agentController.updateSettings { it.copy(hudCapsuleSize = cs) } })
+                }
             }
             Text("Control Pacing: ${settings.pacing.label}", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -180,46 +305,87 @@ fun SettingsScreen(
                     CapsuleGhostButton(p.name.lowercase().replaceFirstChar { it.uppercase() }, onClick = { app.agentController.updateSettings { it.copy(pacing = p) } })
                 }
             }
-            Text("Default Mode: ${settings.defaultMode.title}", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ExecutionMode.entries.forEach { m ->
-                    CapsuleGhostButton(m.title, onClick = { app.agentController.setMode(m) })
-                }
-            }
         }
 
-        // 3. Voice & Language
+        // 3. Voice & Language (Multi-engine STT + Wide Endpointing)
         StationeryCard {
             Text("3. Voice & Language", style = MaterialTheme.typography.titleMedium)
-            SettingSwitchRow("Spoken Replies", "Read answers aloud via Android Text-to-Speech.", settings.spokenReplies) { c ->
+            SettingSwitchRow("Wide Endpointing Silence", "Waits 2.2s before cutting off so natural pauses work smoothly.", settings.wideEndpointing) { c ->
+                app.agentController.updateSettings { it.copy(wideEndpointing = c) }
+            }
+            SettingSwitchRow("Spoken Replies", "Reads concise answers aloud via system voice (interruptible).", settings.spokenReplies) { c ->
                 app.agentController.updateSettings { it.copy(spokenReplies = c) }
             }
-            SettingSwitchRow("Auto-Mute Mic in Settings", "OpenSky privacy: pauses mic when editing Settings.", settings.autoMuteInSettings) { c ->
+            SettingSwitchRow("Auto-Mute Mic in Settings", "Pauses mic automatically while editing Settings.", settings.autoMuteInSettings) { c ->
                 app.agentController.updateSettings { it.copy(autoMuteInSettings = c) }
             }
-            SettingSwitchRow("Volume Down x2 Kill Switch", "Double-press Volume Down within 1s to abort immediately.", settings.volumeKillSwitchEnabled) { c ->
+            SettingSwitchRow("Volume Down x2 Kill Switch", "Double-press Volume Down within 1s to abort instantly.", settings.volumeKillSwitchEnabled) { c ->
                 app.agentController.updateSettings { it.copy(volumeKillSwitchEnabled = c) }
+            }
+            Text("STT Engine: ${settings.sttMode.label}", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SttMode.entries.forEach { m ->
+                    CapsuleGhostButton(m.name.lowercase().replace("_", " ").replaceFirstChar { it.uppercase() }, onClick = {
+                        app.agentController.updateSettings { it.copy(sttMode = m) }
+                    })
+                }
             }
             Text("Language: ${settings.sttLanguage}", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("auto", "en", "hi", "hi-Latn", "es").forEach { code ->
+                listOf("auto", "en", "hi", "hi-Latn", "es", "pt-BR").forEach { code ->
                     CapsuleGhostButton(code, onClick = { app.agentController.updateSettings { it.copy(sttLanguage = code) } })
                 }
             }
         }
 
-        // 4. Safety & Privacy
+        // 4. Safety, 3 Approval Tiers, Per-App Privacy & App Memory
         StationeryCard {
-            Text("4. Safety & Privacy", style = MaterialTheme.typography.titleMedium)
-            Text("Payments, logins, OTPs & signatures ALWAYS ask — even in 15+ languages.", fontSize = 12.sp, color = SkyDiveColors.AccentTeal, fontWeight = FontWeight.Medium)
-            SettingSwitchRow("Ask before sending messages/emails", null, settings.confirmSend) { c -> app.agentController.updateSettings { it.copy(confirmSend = c) } }
-            SettingSwitchRow("Ask before deleting / Don't Save", null, settings.confirmDelete) { c -> app.agentController.updateSettings { it.copy(confirmDelete = c) } }
-            SettingSwitchRow("Ask before uninstall / reset", null, settings.confirmCloseOrUninstall) { c -> app.agentController.updateSettings { it.copy(confirmCloseOrUninstall = c) } }
-            SettingSwitchRow("Hide passwords & password managers", "Blacks out password fields & manager apps before capture.", settings.hidePasswordsAndManagers) { c -> app.agentController.updateSettings { it.copy(hidePasswordsAndManagers = c) } }
-            SettingSwitchRow("Private Single-App Mode", "Restrict SkyDive to one chosen app package.", settings.privateModeEnabled) { c -> app.agentController.updateSettings { it.copy(privateModeEnabled = c) } }
-            if (settings.privateModeEnabled) {
-                OutlinedTextField(value = settings.privateAppPackage, onValueChange = { pkg -> app.agentController.updateSettings { it.copy(privateAppPackage = pkg.trim()) } }, label = { Text("Allowed package (e.g. com.android.chrome)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Text("4. Safety, Privacy & App Memory", style = MaterialTheme.typography.titleMedium)
+            Text("Approval Tier: ${settings.approvalTier.title}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.Ink)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ApprovalTier.entries.forEach { tier ->
+                    CapsuleGhostButton(
+                        if (settings.approvalTier == tier) "${tier.title} ✓" else tier.title,
+                        onClick = { app.agentController.updateSettings { it.copy(approvalTier = tier) } }
+                    )
+                }
             }
+            Text("Hard Safety Floor ALWAYS asks in ALL tiers (payments/UPI, logins, OTPs, signatures, sending, deleting, system perms). Turbo resets to Smart on Stop/restart.", fontSize = 11.5.sp, color = SkyDiveColors.AccentTeal)
+            SettingSwitchRow("Hide passwords & password managers", "Blacks out password fields & manager apps before capture.", settings.hidePasswordsAndManagers) { c ->
+                app.agentController.updateSettings { it.copy(hidePasswordsAndManagers = c) }
+            }
+
+            // Per-App Privacy Rules (Allow / Observe Only / Exclude)
+            Text("Per-App Privacy Rules (${settings.appPrivacyRules.size})", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.Ink)
+            settings.appPrivacyRules.forEach { (pkg, rule) ->
+                Text("• $pkg → ${rule.label}", fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
+            }
+            OutlinedTextField(value = rulePkg, onValueChange = { rulePkg = it }, label = { Text("Package name (e.g. com.phonepe.app)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AppPrivacyRule.entries.forEach { r ->
+                    CapsuleGhostButton(if (ruleMode == r) "${r.label} ✓" else r.label, onClick = { ruleMode = r })
+                }
+            }
+            CapsuleGhostButton("Save Privacy Rule", onClick = {
+                if (rulePkg.isNotBlank()) {
+                    app.agentController.updateSettings { it.copy(appPrivacyRules = it.appPrivacyRules + (rulePkg.trim() to ruleMode)) }
+                    rulePkg = ""
+                }
+            })
+
+            // Per-App Memory / Notes (sent ONLY when that app is foreground!)
+            Text("Per-App Memory Notes (${settings.appNotes.size})", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.Ink)
+            settings.appNotes.forEach { (pkg, note) ->
+                Text("• $pkg: \"$note\"", fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
+            }
+            OutlinedTextField(value = notePkg, onValueChange = { notePkg = it }, label = { Text("App package (e.g. com.whatsapp)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = noteBody, onValueChange = { noteBody = it }, label = { Text("Rule (e.g. Keep replies short and polite)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            CapsuleGhostButton("Save App Note", onClick = {
+                if (notePkg.isNotBlank() && noteBody.isNotBlank()) {
+                    app.agentController.updateSettings { it.copy(appNotes = it.appNotes + (notePkg.trim() to noteBody.trim())) }
+                    notePkg = ""; noteBody = ""
+                }
+            })
         }
 
         // 5. Workflows & Macros
@@ -241,7 +407,7 @@ fun SettingsScreen(
             })
         }
 
-        // 6. Permissions & Diagnostics (with Crash Log Viewer!)
+        // 6. Diagnostics, readiness.json, JSONL Traces & Crash Log
         StationeryCard {
             Text("6. Permissions & Diagnostics", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -249,14 +415,25 @@ fun SettingsScreen(
                 CapsuleGhostButton("Overlay", onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) } })
                 CapsulePrimaryButton("Self-Check", onClick = {
                     doctorResults = SkyDiveDoctor.run(context, settings, app.keyStore)
+                    readinessText = SkyDiveDoctor.readSnapshot(context)
+                    tracePreview = JsonlTraceLogger.readLatestTrace(context, 1200)
                     crashText = CrashLogger.readLast(context)
                 })
             }
             doctorResults.forEach { chk ->
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     StatusPill(chk.name, chk.ok)
-                    Text(chk.detail, fontSize = 11.5.sp, color = SkyDiveColors.CardSoftInk)
+                    Text(chk.detail, fontSize = 11.sp, color = SkyDiveColors.CardSoftInk)
                 }
+            }
+            if (readinessText.isNotBlank()) {
+                Text("readiness.json (privacy-safe status):", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.AccentTeal)
+                Text(readinessText.take(450), fontSize = 10.sp, color = SkyDiveColors.SoftInk)
+            }
+            if (tracePreview.isNotBlank()) {
+                Text("Latest JSONL Run Trace (redacted):", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.Ink)
+                Text(tracePreview.take(450), fontSize = 10.sp, color = SkyDiveColors.SoftInk)
+                CapsuleGhostButton("Clear Traces", onClick = { JsonlTraceLogger.clearAll(context); tracePreview = "" })
             }
             if (crashText.isNotBlank()) {
                 Text("Last Saved Crash Log (scrubbed):", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.ErrorCrimson)
@@ -268,11 +445,27 @@ fun SettingsScreen(
             }
         }
 
-        // 7. Updates & About
+        // 7. Backup & Seamless Zero-Uninstall Updates
         StationeryCard {
-            Text("7. Updates & About", style = MaterialTheme.typography.titleMedium)
+            Text("7. Backup & Updates", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CapsuleGhostButton("Copy Backup JSON", onClick = {
+                    clipboard.setText(AnnotatedString(app.keyStore.exportSettingsJson()))
+                    backupStatus = "Copied key-free settings backup to clipboard."
+                })
+                CapsuleGhostButton("Restore from Clipboard", onClick = {
+                    val clip = clipboard.getText()?.text.orEmpty()
+                    val res = app.keyStore.importSettingsJson(clip)
+                    backupStatus = if (res.isSuccess) {
+                        res.getOrNull()?.let { imported -> app.agentController.updateSettings { imported } }
+                        "Settings restored (API keys kept untouched)."
+                    } else "Invalid JSON backup."
+                })
+            }
+            if (backupStatus.isNotBlank()) Text(backupStatus, fontSize = 11.5.sp, color = SkyDiveColors.AccentTeal)
+
             Text("SkyDive v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) • ${BuildConfig.APPLICATION_ID}", style = MaterialTheme.typography.bodySmall)
-            Text("Signed with our permanent release keystore — future updates install directly over this app with zero uninstall.", fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
+            Text("Signed with our permanent release keystore — updates install cleanly in-place with zero uninstall.", fontSize = 11.5.sp, color = SkyDiveColors.SoftInk)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CapsulePrimaryButton("Check for Updates", onClick = { scope.launch { app.appUpdater.checkForUpdates() } })
                 if (updateState is UpdateState.Available) {

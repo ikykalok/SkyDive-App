@@ -2,6 +2,9 @@ package com.ikykalok.skydive.platform.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
@@ -9,6 +12,7 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.ikykalok.skydive.SkyDiveApplication
+import com.ikykalok.skydive.core.config.AppPrivacyRule
 import com.ikykalok.skydive.core.safety.SafetyGate
 import java.util.concurrent.ConcurrentHashMap
 
@@ -24,13 +28,11 @@ data class UiElementNode(
 )
 
 /**
- * Hardened Android AccessibilityService:
- * - Ignores SkyDive's own HUD/Arrow package so the AI never clicks itself.
- * - O(1) ConcurrentHashMap lookup for #N elements.
- * - STRICT password protection (NEVER reads isPassword text).
- * - Automatic dispatchGesture fallback when ACTION_CLICK returns false
- *   (fixes YouTube, Chrome, WhatsApp, and WebViews!).
- * - Supports instant local button matching & numbered overlay badges (OpenSky).
+ * Hardened Android AccessibilityService (SkyDive v1.0.2):
+ * - O(1) ConcurrentHashMap lookup for #N elements (capped at 48 numbered badges).
+ * - STRICT password protection (NEVER reads isPassword text) & per-app EXCLUDE blocking.
+ * - Automatic dispatchGesture fallback when ACTION_CLICK returns false (Chrome, YouTube, WebViews!).
+ * - Clipboard + ACTION_PASTE text entry fallback (restoring prior clipboard safely!).
  * - Volume Down double-press within 1s = instant kill switch.
  */
 class SkyDiveAccessibilityService : AccessibilityService() {
@@ -102,12 +104,14 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         return super.onKeyEvent(event)
     }
 
-    /** Extracts compact interactive nodes (#1..#48 for numbered overlay clarity). */
+    /** Extracts compact interactive nodes (#1..#48) while strictly honoring privacy rules. */
     fun extractInteractiveNodes(privatePackage: String?): List<UiElementNode> {
         val root = runCatching { rootInActiveWindow }.getOrNull() ?: return emptyList()
         val rootPkg = root.packageName?.toString().orEmpty()
-        if (rootPkg == packageName && privatePackage.isNullOrBlank()) {
-            // SkyDive itself is in front — return clean nodes for diagnostics without exposing secrets
+        val settings = SkyDiveApplication.maybeInstance()?.agentController?.currentSettings()
+        if (settings != null && SafetyGate.privacyRuleFor(rootPkg, settings) == AppPrivacyRule.EXCLUDE) {
+            nodeMap.clear()
+            return emptyList()
         }
         if (!privatePackage.isNullOrBlank() && !rootPkg.equals(privatePackage, ignoreCase = true)) {
             return emptyList()
@@ -119,7 +123,7 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         var nextId = 1
 
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 28 || nextId > 60) return
+            if (node == null || depth > 28 || nextId > 48) return
             if (!node.isVisibleToUser) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
@@ -164,7 +168,7 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         return out
     }
 
-    /** Returns a compact hash of the active UI tree for DeskDive's LoopGuard & Watch Mode. */
+    /** Returns a compact hash of the active UI tree for LoopGuard & check_steps verification. */
     fun computeTreeHash(nodes: List<UiElementNode>): Int {
         var h = currentForegroundPackage.hashCode()
         nodes.take(40).forEach { n ->
@@ -175,7 +179,6 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         return h
     }
 
-    /** Checks if visible screen text contains `expected` (OpenSky workflow expect guard / Watch Mode). */
     fun screenContainsText(expected: String): Boolean {
         val needle = expected.trim().lowercase()
         if (needle.isEmpty()) return true
@@ -213,14 +216,19 @@ class SkyDiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Clicks node #N via Accessibility first, automatically falling back to a real
-     * center tap gesture if the app ignores ACTION_CLICK (Chrome, YouTube, WebViews!).
+     * Clicks node #N via Accessibility first, automatically falling back to parent click
+     * or real center tap gesture if the app ignores ACTION_CLICK.
      */
     fun performNodeClick(id: Int, expectedLabel: String? = null, allowGestureFallback: Boolean = true): Boolean {
         val node = nodeMap[id] ?: return false
         runCatching { node.refresh() }
         val pkg = node.packageName?.toString()
-        if (SafetyGate.isPasswordManager(pkg)) return false
+        val settings = SkyDiveApplication.maybeInstance()?.agentController?.currentSettings()
+        if (SafetyGate.isPasswordManager(pkg) ||
+            (settings != null && SafetyGate.privacyRuleFor(pkg, settings) != AppPrivacyRule.ALLOW)
+        ) {
+            return false
+        }
 
         if (!expectedLabel.isNullOrBlank() && !node.isPassword) {
             val actual = (node.contentDescription?.toString() ?: node.text?.toString() ?: "").trim()
@@ -231,10 +239,8 @@ class SkyDiveAccessibilityService : AccessibilityService() {
 
         val rect = Rect()
         node.getBoundsInScreen(rect)
-        val axClicked = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
-        if (axClicked) return true
+        if (runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) return true
 
-        // Fallback to parent clickable node
         var parent = runCatching { node.parent }.getOrNull()
         var hops = 0
         while (parent != null && hops < 3) {
@@ -245,7 +251,6 @@ class SkyDiveAccessibilityService : AccessibilityService() {
             hops++
         }
 
-        // Real gesture fallback at exact element center!
         if (allowGestureFallback && !rect.isEmpty) {
             dispatchTap(rect.exactCenterX(), rect.exactCenterY())
             return true
@@ -275,11 +280,13 @@ class SkyDiveAccessibilityService : AccessibilityService() {
     fun performNodeSetText(id: Int, text: String): Boolean {
         val node = nodeMap[id] ?: return false
         runCatching { node.refresh() }
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
-        return runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+        if (runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)) return true
+        // Clipboard + ACTION_PASTE fallback (restores previous clipboard safely!)
+        return pasteViaClipboard(node, text)
     }
 
     fun performFocusedSetText(text: String): Boolean {
@@ -288,8 +295,20 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+        if (runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)) return true
+        return pasteViaClipboard(focused, text)
     }
+
+    private fun pasteViaClipboard(node: AccessibilityNodeInfo, text: String): Boolean = runCatching {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val previous = cm.primaryClip
+        cm.setPrimaryClip(ClipData.newPlainText("skydive_input", text))
+        val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (previous != null) {
+            cm.setPrimaryClip(previous)
+        }
+        pasted
+    }.getOrDefault(false)
 
     fun performNodeScroll(id: Int, forward: Boolean): Boolean {
         val node = nodeMap[id] ?: return false
@@ -334,10 +353,7 @@ class SkyDiveAccessibilityService : AccessibilityService() {
     }.getOrDefault(false)
 
     fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 280L): Boolean = runCatching {
-        val path = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
-        }
+        val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(80L, 1200L))
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }.getOrDefault(false)

@@ -35,6 +35,9 @@ import com.ikykalok.skydive.SkyDiveApplication
 import com.ikykalok.skydive.core.agent.AgentUiState
 import com.ikykalok.skydive.core.agent.GuideAnnotation
 import com.ikykalok.skydive.core.agent.HudPhase
+import com.ikykalok.skydive.core.commands.GridState
+import com.ikykalok.skydive.core.config.CapsuleSize
+import com.ikykalok.skydive.core.config.ExecutionMode
 import com.ikykalok.skydive.core.storage.CrashLogger
 import com.ikykalok.skydive.platform.accessibility.UiElementNode
 import kotlinx.coroutines.CoroutineScope
@@ -44,9 +47,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * 100% Native Android View Top HUD + Animated Floating Navigation Arrow +
- * Numbered Controls Overlay (zero Compose-in-Service crashes!).
- * Runs cleanly as FOREGROUND_SERVICE_TYPE_SPECIAL_USE on Android 14/15.
+ * 100% Native Android View Top Floating Capsule HUD + Skywing Companion Badge +
+ * Animated Navigation Arrow + 1-48 Numbered Controls + 3x3 Recursive Aiming Grid.
+ * Zero Compose-in-Service crashes! Runs cleanly as FOREGROUND_SERVICE_TYPE_SPECIAL_USE.
  */
 class TopHudOverlayService : Service() {
 
@@ -55,16 +58,24 @@ class TopHudOverlayService : Service() {
     private var hudContainer: LinearLayout? = null
     private var overlayCanvas: SkyDiveOverlayCanvas? = null
 
+    private lateinit var skywingView: SkywingBadgeView
     private lateinit var dotView: View
     private lateinit var titleText: TextView
     private lateinit var timerText: TextView
     private lateinit var responseText: TextView
+    private lateinit var modeChipRow: LinearLayout
+    private val modeChips = mutableMapOf<ExecutionMode, Button>()
+    private lateinit var historyToggle: TextView
+    private lateinit var historyText: TextView
     private lateinit var actionRow: LinearLayout
     private lateinit var micBtn: Button
     private lateinit var numbersBtn: Button
+    private lateinit var gridBtn: Button
     private lateinit var stopBtn: Button
+    private lateinit var closeBtn: Button
     private lateinit var cancelConfirmBtn: Button
     private lateinit var nowConfirmBtn: Button
+    private var historyExpanded = false
 
     companion object {
         const val CHANNEL_ID = "skydive_hud_channel"
@@ -86,11 +97,8 @@ class TopHudOverlayService : Service() {
             if (!Settings.canDrawOverlays(context)) return
             val intent = Intent(context, TopHudOverlayService::class.java)
             runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
             }.onFailure { CrashLogger.record(context, "TopHudStart", it) }
         }
 
@@ -98,21 +106,19 @@ class TopHudOverlayService : Service() {
             runCatching { context.stopService(Intent(context, TopHudOverlayService::class.java)) }
         }
 
-        /** Smoothly glides the floating arrow to (x, y), shows label, and pulses tap ripple. */
         fun animatePointerTap(x: Float, y: Float, label: String) {
             activeInstance?.let { svc ->
                 svc.scope.launch { svc.overlayCanvas?.animateTo(x, y, label, tapRipple = true) }
             }
         }
 
-        /** Smoothly sweeps the floating arrow along a swipe/scroll path. */
         fun animatePointerSwipe(x1: Float, y1: Float, x2: Float, y2: Float, label: String) {
             activeInstance?.let { svc ->
                 svc.scope.launch { svc.overlayCanvas?.animateSwipe(x1, y1, x2, y2, label) }
             }
         }
 
-        /** DeskDive self-exclusion: temporarily hides HUD & Arrow so AI never sees/clicks itself. */
+        /** Self-exclusion: temporarily hides HUD & Arrow during frame capture. */
         fun setCleanCaptureHidden(hidden: Boolean) {
             isCapturingCleanFrame = hidden
             activeInstance?.let { svc ->
@@ -192,11 +198,11 @@ class TopHudOverlayService : Service() {
         val app = SkyDiveApplication.maybeInstance()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             elevation = dp(8).toFloat()
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FAF8F0")) // Elevated warm cream paper
-                cornerRadius = dp(22).toFloat()
+                setColor(Color.parseColor("#FAF8F0"))
+                cornerRadius = dp(20).toFloat()
                 setStroke(dp(1), Color.parseColor("#2A282524"))
             }
         }
@@ -206,18 +212,21 @@ class TopHudOverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        skywingView = SkywingBadgeView(this)
+        headerRow.addView(skywingView, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(6) })
+
         dotView = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#034F46"))
             }
         }
-        headerRow.addView(dotView, LinearLayout.LayoutParams(dp(9), dp(9)).apply { marginEnd = dp(8) })
+        headerRow.addView(dotView, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(7) })
 
         titleText = TextView(this).apply {
             text = "SkyDive • Ready"
             setTextColor(Color.parseColor("#2A2825"))
-            textSize = 13f
+            textSize = 12.5f
             maxLines = 1
         }
         headerRow.addView(titleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -225,42 +234,95 @@ class TopHudOverlayService : Service() {
         timerText = TextView(this).apply {
             text = ""
             setTextColor(Color.parseColor("#6B6458"))
-            textSize = 11f
+            textSize = 10.5f
             visibility = View.GONE
         }
-        headerRow.addView(timerText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        headerRow.addView(timerText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(5) })
 
         numbersBtn = makeCapsuleButton("#", "#EFEADF", "#2A2825").apply {
             setOnClickListener { app?.agentController?.toggleNumberedControls() }
         }
-        headerRow.addView(numbersBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(5) })
+        headerRow.addView(numbersBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
+
+        gridBtn = makeCapsuleButton("⊞", "#EFEADF", "#2A2825").apply {
+            setOnClickListener { app?.agentController?.toggleGrid() }
+        }
+        headerRow.addView(gridBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
 
         micBtn = makeCapsuleButton("Mic", "#034F46", "#FFFFFF").apply {
             setOnClickListener { app?.agentController?.startVoiceListening() }
         }
-        headerRow.addView(micBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(5) })
+        headerRow.addView(micBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
 
         stopBtn = makeCapsuleButton("Stop", "#9C241E", "#FFFFFF").apply {
             visibility = View.GONE
             setOnClickListener { app?.agentController?.stopActiveRun() }
         }
-        headerRow.addView(stopBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)))
+        headerRow.addView(stopBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
+
+        closeBtn = makeCapsuleButton("×", "#EFEADF", "#6B6458").apply {
+            setOnClickListener {
+                app?.agentController?.stopActiveRun()
+                stopSelf()
+            }
+        }
+        headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)))
 
         root.addView(headerRow)
 
+        // 1-Tap 4-Mode Switcher directly inside the floating capsule (zero Settings detour!)
+        modeChipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        ExecutionMode.primaryModes.forEachIndexed { idx, mode ->
+            val btn = makeCapsuleButton(mode.title, "#EFEADF", "#2A2825").apply {
+                textSize = 10.5f
+                setPadding(dp(8), 0, dp(8), 0)
+                setOnClickListener { app?.agentController?.setMode(mode) }
+            }
+            modeChips[mode] = btn
+            modeChipRow.addView(btn, LinearLayout.LayoutParams(0, dp(25), 1f).apply {
+                if (idx < ExecutionMode.primaryModes.lastIndex) marginEnd = dp(4)
+            })
+        }
+        root.addView(modeChipRow)
+
         responseText = TextView(this).apply {
             setTextColor(Color.parseColor("#2A2825"))
-            textSize = 12.5f
-            setPadding(0, dp(7), 0, 0)
+            textSize = 12f
+            setPadding(0, dp(6), 0, 0)
             visibility = View.GONE
             maxLines = 5
         }
         root.addView(responseText)
 
+        historyToggle = TextView(this).apply {
+            setTextColor(Color.parseColor("#034F46"))
+            textSize = 11f
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+            setOnClickListener {
+                historyExpanded = !historyExpanded
+                historyText.visibility = if (historyExpanded) View.VISIBLE else View.GONE
+                text = if (historyExpanded) "Hide steps ▲" else "Show steps ▼"
+            }
+        }
+        root.addView(historyToggle)
+
+        historyText = TextView(this).apply {
+            setTextColor(Color.parseColor("#6B6458"))
+            textSize = 11f
+            setPadding(dp(4), dp(3), dp(4), dp(2))
+            visibility = View.GONE
+        }
+        root.addView(historyText)
+
         actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(7), 0, 0)
             visibility = View.GONE
         }
         cancelConfirmBtn = makeCapsuleButton("Cancel", "#EFEADF", "#2A2825").apply {
@@ -269,19 +331,19 @@ class TopHudOverlayService : Service() {
         nowConfirmBtn = makeCapsuleButton("Allow", "#034F46", "#FFFFFF").apply {
             setOnClickListener { app?.agentController?.confirmPending(true) }
         }
-        actionRow.addView(cancelConfirmBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(8) })
-        actionRow.addView(nowConfirmBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)))
+        actionRow.addView(cancelConfirmBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(8) })
+        actionRow.addView(nowConfirmBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)))
         root.addView(actionRow)
 
         val params = WindowManager.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(24),
+            resources.displayMetrics.widthPixels - dp(20),
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(38)
+            y = dp(34)
         }
 
         // Smooth drag-to-reposition on the Top HUD pill
@@ -312,9 +374,9 @@ class TopHudOverlayService : Service() {
         Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 11.5f
+            textSize = 11f
             setTextColor(Color.parseColor(fgHex))
-            setPadding(dp(11), 0, dp(11), 0)
+            setPadding(dp(9), 0, dp(9), 0)
             minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
@@ -332,12 +394,24 @@ class TopHudOverlayService : Service() {
                 if (vs.listening && vs.partialTranscript.isNotBlank()) {
                     responseText.text = vs.partialTranscript
                     responseText.visibility = View.VISIBLE
+                } else if (vs.transcribing) {
+                    responseText.text = "Transcribing audio…"
+                    responseText.visibility = View.VISIBLE
                 }
             }
         }
     }
 
     private fun render(st: AgentUiState) {
+        val settings = SkyDiveApplication.maybeInstance()?.agentController?.currentSettings()
+        val showWing = settings?.showSkywingCompanion != false
+        skywingView.visibility = if (showWing) View.VISIBLE else View.GONE
+        skywingView.setPhase(st.phase)
+
+        val compact = settings?.hudCapsuleSize == CapsuleSize.COMPACT
+        modeChipRow.visibility = if (compact && st.phase == HudPhase.IDLE) View.GONE else View.VISIBLE
+        gridBtn.visibility = if (settings?.showGridShortcut != false) View.VISIBLE else View.GONE
+
         val dotColor = when (st.phase) {
             HudPhase.IDLE -> "#034F46"
             HudPhase.LISTENING -> "#034F46"
@@ -345,6 +419,7 @@ class TopHudOverlayService : Service() {
             HudPhase.ACTING -> "#0B6B5E"
             HudPhase.CONFIRMING -> "#F0AE39"
             HudPhase.WATCHING -> "#5E224A"
+            HudPhase.DONE -> "#034F46"
             HudPhase.ERROR -> "#9C241E"
         }
         (dotView.background as? GradientDrawable)?.setColor(Color.parseColor(dotColor))
@@ -352,14 +427,22 @@ class TopHudOverlayService : Service() {
         titleText.text = when (st.phase) {
             HudPhase.IDLE -> "SkyDive • ${st.activeMode.title}"
             HudPhase.LISTENING -> "Listening…"
-            HudPhase.THINKING -> "Thinking…"
+            HudPhase.THINKING -> st.statusText.ifBlank { "Thinking…" }
             HudPhase.ACTING -> st.statusText.ifBlank { "Acting…" }
-            HudPhase.WATCHING -> "Watching screen…"
-            HudPhase.CONFIRMING -> "Confirm (${st.confirmation?.secondsRemaining ?: 0}s)"
+            HudPhase.WATCHING -> "Watching…"
+            HudPhase.CONFIRMING -> "Approve? (${st.confirmation?.secondsRemaining ?: 0}s)"
+            HudPhase.DONE -> "Done ✓"
             HudPhase.ERROR -> "Attention"
         }
 
-        val active = st.phase != HudPhase.IDLE && st.phase != HudPhase.ERROR
+        // Highlight active mode chip in Deep Forest Teal
+        modeChips.forEach { (mode, btn) ->
+            val selected = st.activeMode == mode
+            (btn.background as? GradientDrawable)?.setColor(Color.parseColor(if (selected) "#034F46" else "#EFEADF"))
+            btn.setTextColor(Color.parseColor(if (selected) "#FFFFFF" else "#2A2825"))
+        }
+
+        val active = st.phase !in setOf(HudPhase.IDLE, HudPhase.DONE, HudPhase.ERROR)
         timerText.visibility = if (active) View.VISIBLE else View.GONE
         timerText.text = "%d:%02d".format(st.elapsedSeconds / 60, st.elapsedSeconds % 60)
         stopBtn.visibility = if (active) View.VISIBLE else View.GONE
@@ -376,10 +459,22 @@ class TopHudOverlayService : Service() {
         responseText.visibility = if (body.isNotBlank()) View.VISIBLE else View.GONE
         actionRow.visibility = if (st.phase == HudPhase.CONFIRMING) View.VISIBLE else View.GONE
 
+        // Collapsible Step History Drawer
+        if (st.recentSteps.isNotEmpty()) {
+            historyToggle.visibility = View.VISIBLE
+            historyToggle.text = if (historyExpanded) "Hide steps (${st.recentSteps.size}) ▲" else "Show steps (${st.recentSteps.size}) ▼"
+            historyText.text = st.recentSteps.mapIndexed { i, step -> "${i + 1}. $step" }.joinToString("\n")
+            historyText.visibility = if (historyExpanded) View.VISIBLE else View.GONE
+        } else {
+            historyToggle.visibility = View.GONE
+            historyText.visibility = View.GONE
+        }
+
         overlayCanvas?.updateState(
-            showArrow = st.showArrow && SkyDiveApplication.maybeInstance()?.agentController?.currentSettings()?.showPointerArrow != false,
+            showArrow = st.showArrow && settings?.showPointerArrow != false,
             annotations = st.annotations,
-            numberedNodes = if (st.showNumbers) st.numberedNodes else emptyList()
+            numberedNodes = if (st.showNumbers) st.numberedNodes else emptyList(),
+            gridState = st.gridState
         )
     }
 
@@ -416,11 +511,73 @@ class TopHudOverlayService : Service() {
 }
 
 /**
+ * Minimalist animated Skywing companion wing badge (inspired by Valen-Team/open-skydive).
+ * Reacts subtly across Idle, Listening, Thinking, Acting, Confirming, Done, and Error.
+ */
+private class SkywingBadgeView(context: Context) : View(context) {
+    private var phase: HudPhase = HudPhase.IDLE
+    private var pulse = 0f
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val wingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FAF8F0"); style = Paint.Style.FILL }
+    private val path = Path()
+    private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = 1400L
+        repeatCount = ValueAnimator.INFINITE
+        repeatMode = ValueAnimator.REVERSE
+        addUpdateListener {
+            pulse = it.animatedValue as Float
+            invalidate()
+        }
+    }
+
+    fun setPhase(next: HudPhase) {
+        if (phase != next) {
+            phase = next
+            if (next in setOf(HudPhase.LISTENING, HudPhase.THINKING, HudPhase.ACTING, HudPhase.WATCHING)) {
+                if (!animator.isStarted) animator.start()
+            } else {
+                animator.cancel()
+                pulse = 0f
+            }
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = (minOf(width, height) / 2f) - 1f
+        bgPaint.color = Color.parseColor(
+            when (phase) {
+                HudPhase.ERROR -> "#9C241E"
+                HudPhase.CONFIRMING, HudPhase.THINKING -> "#F0AE39"
+                HudPhase.WATCHING -> "#5E224A"
+                else -> "#034F46"
+            }
+        )
+        canvas.drawCircle(cx, cy, r, bgPaint)
+        val flap = if (phase == HudPhase.LISTENING || phase == HudPhase.ACTING) pulse * r * 0.18f else 0f
+        path.reset()
+        path.moveTo(cx - r * 0.55f, cy + r * 0.15f - flap)
+        path.lineTo(cx, cy - r * 0.42f)
+        path.lineTo(cx + r * 0.55f, cy + r * 0.15f - flap)
+        path.lineTo(cx, cy + r * 0.05f)
+        path.close()
+        canvas.drawPath(path, wingPaint)
+    }
+
+    override fun onDetachedFromWindow() {
+        animator.cancel()
+        super.onDetachedFromWindow()
+    }
+}
+
+/**
  * Click-through full-screen Canvas drawing:
- * 1) Signature Animated Floating Navigation Arrow (#034F46 teal + #FAF8F0 ivory outline)
- * 2) Expanding teal tap ripple ring & swipe trail
- * 3) OpenSky Numbered Controls Overlay (1, 2, 3...)
- * 4) Guide drawing annotations (circle, arrow, highlight)
+ * 1) Guide annotations (dual-stroke teal + ivory)
+ * 2) 3x3 Recursive Aiming Grid (Valen-Team/open-skydive)
+ * 3) 1-48 Numbered Controls Overlay
+ * 4) Signature Animated Floating Navigation Arrow + tap ripple + swipe trail
  */
 private class SkyDiveOverlayCanvas(context: Context) : View(context) {
     private var showArrow = false
@@ -435,6 +592,7 @@ private class SkyDiveOverlayCanvas(context: Context) : View(context) {
 
     private var annotations: List<GuideAnnotation> = emptyList()
     private var numberedNodes: List<UiElementNode> = emptyList()
+    private var gridState: GridState = GridState()
 
     private val arrowFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#034F46"); style = Paint.Style.FILL }
     private val arrowStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -447,18 +605,28 @@ private class SkyDiveOverlayCanvas(context: Context) : View(context) {
     private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0B6B5E"); style = Paint.Style.STROKE; strokeWidth = 8f; strokeCap = Paint.Cap.ROUND }
     private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#034F46"); style = Paint.Style.FILL }
     private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FAF8F0"); textSize = 30f; textAlign = Paint.Align.CENTER; isFakeBoldText = true }
+    private val gridBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CC034F46"); style = Paint.Style.STROKE; strokeWidth = 3.5f }
+    private val gridFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22FAF8F0"); style = Paint.Style.FILL }
+    private val gridNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#034F46"); textSize = 42f; textAlign = Paint.Align.CENTER; isFakeBoldText = true }
     private val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FAF8F0"); style = Paint.Style.FILL; setShadowLayer(6f, 0f, 2f, Color.parseColor("#552A2825")) }
     private val pillBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#034F46"); style = Paint.Style.STROKE; strokeWidth = 3f }
-    private val pillText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A2825"); textSize = 30f; isFakeBoldText = true }
+    private val pillText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A2825"); textSize = 28f; isFakeBoldText = true }
     private val guideStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#034F46"); style = Paint.Style.STROKE; strokeWidth = 7f }
+    private val guideOuterStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FAF8F0"); style = Paint.Style.STROKE; strokeWidth = 11f }
     private val guideFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2E034F46"); style = Paint.Style.FILL }
     private val arrowPath = Path()
     private val glideInterpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
 
-    fun updateState(showArrow: Boolean, annotations: List<GuideAnnotation>, numberedNodes: List<UiElementNode>) {
+    fun updateState(
+        showArrow: Boolean,
+        annotations: List<GuideAnnotation>,
+        numberedNodes: List<UiElementNode>,
+        gridState: GridState
+    ) {
         this.showArrow = showArrow
         this.annotations = annotations
         this.numberedNodes = numberedNodes
+        this.gridState = gridState
         invalidate()
     }
 
@@ -514,16 +682,45 @@ private class SkyDiveOverlayCanvas(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        // 1. Guide annotations
-        for (a in annotations) {
-            when (a.kind) {
-                "circle", "point" -> { canvas.drawCircle(a.x1, a.y1, a.radius, guideFill); canvas.drawCircle(a.x1, a.y1, a.radius, guideStroke) }
-                "highlight" -> { canvas.drawRect(a.x1, a.y1, a.x2, a.y2, guideFill); canvas.drawRect(a.x1, a.y1, a.x2, a.y2, guideStroke) }
-                "arrow" -> { canvas.drawLine(a.x1, a.y1, a.x2, a.y2, guideStroke); canvas.drawCircle(a.x2, a.y2, 14f, badgeBg) }
+        // 1. Recursive 3x3 Aiming Grid (Valen-Team/open-skydive)
+        if (gridState.active) {
+            for (cell in gridState.cells) {
+                val l = (cell.left / 1000f) * width
+                val t = (cell.top / 1000f) * height
+                val r = ((cell.left + cell.size) / 1000f) * width
+                val b = ((cell.top + cell.size) / 1000f) * height
+                canvas.drawRect(l, t, r, b, gridFill)
+                canvas.drawRect(l, t, r, b, gridBorder)
+                val cx = (l + r) / 2f
+                val cy = (t + b) / 2f
+                canvas.drawCircle(cx, cy, 28f, pillBg)
+                canvas.drawCircle(cx, cy, 28f, pillBorder)
+                canvas.drawText(cell.number.toString(), cx, cy + 14f, gridNumPaint)
             }
         }
 
-        // 2. OpenSky Numbered Controls Overlay (1..48)
+        // 2. Guide annotations (dual-stroke teal + ivory for visibility on ANY background!)
+        for (a in annotations) {
+            when (a.kind) {
+                "circle", "point" -> {
+                    canvas.drawCircle(a.x1, a.y1, a.radius, guideFill)
+                    canvas.drawCircle(a.x1, a.y1, a.radius, guideOuterStroke)
+                    canvas.drawCircle(a.x1, a.y1, a.radius, guideStroke)
+                }
+                "highlight" -> {
+                    canvas.drawRect(a.x1, a.y1, a.x2, a.y2, guideFill)
+                    canvas.drawRect(a.x1, a.y1, a.x2, a.y2, guideOuterStroke)
+                    canvas.drawRect(a.x1, a.y1, a.x2, a.y2, guideStroke)
+                }
+                "arrow" -> {
+                    canvas.drawLine(a.x1, a.y1, a.x2, a.y2, guideOuterStroke)
+                    canvas.drawLine(a.x1, a.y1, a.x2, a.y2, guideStroke)
+                    canvas.drawCircle(a.x2, a.y2, 14f, badgeBg)
+                }
+            }
+        }
+
+        // 3. Numbered Controls Overlay (1..48)
         for (n in numberedNodes.take(48)) {
             val bx = (n.bounds.left + 20f).coerceIn(28f, width - 28f)
             val by = (n.bounds.top + 20f).coerceIn(110f, height - 28f)
@@ -535,7 +732,7 @@ private class SkyDiveOverlayCanvas(context: Context) : View(context) {
 
         if (!showArrow) return
 
-        // 3. Swipe trail & Tap ripple
+        // 4. Swipe trail & Tap ripple
         if (swipeTrailAlpha > 5) {
             trailPaint.alpha = swipeTrailAlpha
             canvas.drawLine(swipeStartX, swipeStartY, pointerX, pointerY, trailPaint)
@@ -545,7 +742,7 @@ private class SkyDiveOverlayCanvas(context: Context) : View(context) {
             canvas.drawCircle(pointerX, pointerY, rippleRadius, ripplePaint)
         }
 
-        // 4. Floating Navigation Arrow (tip sits exactly at pointerX, pointerY!)
+        // 5. Floating Navigation Arrow (tip sits precisely at pointerX, pointerY!)
         arrowPath.reset()
         arrowPath.moveTo(pointerX, pointerY)
         arrowPath.lineTo(pointerX + 44f, pointerY + 18f)
@@ -555,13 +752,12 @@ private class SkyDiveOverlayCanvas(context: Context) : View(context) {
         canvas.drawPath(arrowPath, arrowFill)
         canvas.drawPath(arrowPath, arrowStroke)
 
-        // 5. Micro-status pill next to the arrow
         if (pointerLabel.isNotBlank()) {
             val tw = pillText.measureText(pointerLabel)
             val px = (pointerX + 36f).coerceIn(16f, width - tw - 48f)
             val py = (pointerY + 42f).coerceIn(120f, height - 60f)
-            canvas.drawRoundRect(px - 14f, py - 30f, px + tw + 14f, py + 12f, 24f, 24f, pillBg)
-            canvas.drawRoundRect(px - 14f, py - 30f, px + tw + 14f, py + 12f, 24f, 24f, pillBorder)
+            canvas.drawRoundRect(px - 14f, py - 28f, px + tw + 14f, py + 12f, 24f, 24f, pillBg)
+            canvas.drawRoundRect(px - 14f, py - 28f, px + tw + 14f, py + 12f, 24f, 24f, pillBorder)
             canvas.drawText(pointerLabel, px, py, pillText)
         }
     }

@@ -30,6 +30,7 @@ import androidx.core.app.NotificationCompat
 import com.ikykalok.skydive.MainActivity
 import com.ikykalok.skydive.R
 import com.ikykalok.skydive.SkyDiveApplication
+import com.ikykalok.skydive.core.config.AppPrivacyRule
 import com.ikykalok.skydive.core.safety.SafetyGate
 import com.ikykalok.skydive.core.storage.CrashLogger
 import com.ikykalok.skydive.platform.accessibility.SkyDiveAccessibilityService
@@ -265,9 +266,7 @@ class ScreenCaptureService : Service() {
         val settings = SkyDiveApplication.maybeInstance()?.agentController?.currentSettings()
         val fgPkg = SkyDiveAccessibilityService.currentForegroundPackage
 
-        val hideWholeFrame = (settings?.privateModeEnabled == true &&
-            settings.privateAppPackage.isNotBlank() &&
-            !fgPkg.equals(settings.privateAppPackage, ignoreCase = true)) ||
+        val hideWholeFrame = (settings != null && SafetyGate.privacyRuleFor(fgPkg, settings) == AppPrivacyRule.EXCLUDE) ||
             (settings?.hidePasswordsAndManagers != false && SafetyGate.isPasswordManager(fgPkg))
 
         if (hideWholeFrame) {

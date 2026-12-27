@@ -1,9 +1,9 @@
 package com.ikykalok.skydive.core.commands
 
 /**
- * Multi-language Instant Zero-LLM Command Grammar (<25ms) combining Freefall + OpenSky:
+ * Multi-language Instant Zero-LLM Command Grammar (<25ms) combining Freefall + OpenSky + Valen:
  * Supports English, Hindi/Hinglish, Spanish, French, German, Arabic, Bengali, Chinese,
- * Japanese, Korean, Portuguese, Russian, Italian, Dutch, and Polish.
+ * Japanese, Korean, Portuguese, Russian, Italian, Dutch, Polish + Slash commands + Grid + Math!
  */
 class InstantCommands {
     private var lastScroll: Triple<Long, Float, Float>? = null
@@ -20,6 +20,7 @@ class InstantCommands {
         private val openRegex = Regex("""^(?:open|launch|kholo|start)\s+(.+)$""", RegexOption.IGNORE_CASE)
         private val typeRegex = Regex("""^(?:type|write|likho)\s+(.+)$""", RegexOption.IGNORE_CASE)
         private val tapNumberRegex = Regex("""^(?:tap|click|press)\s+(?:number\s+)?#?([1-9]\d?)$""", RegexOption.IGNORE_CASE)
+        private val gridRegex = Regex("""^(?:show\s+grid|grid|grid\s+dikhao)\s*([1-9]*)$""", RegexOption.IGNORE_CASE)
         private val domainRegex = Regex("""^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:[/?#].*)?$""")
 
         private val stopPhrases = setOf(
@@ -43,9 +44,21 @@ class InstantCommands {
         input: String,
         screenWidth: Int = 1080,
         screenHeight: Int = 2400,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        gridActive: Boolean = false
     ): List<AgentCommand>? {
-        val cleaned = politePrefix.replace(input.trim().trimEnd('.', '!', '।', '。'), "").trim()
+        val rawTrim = input.trim()
+        if (rawTrim.startsWith("/")) {
+            val parts = rawTrim.removePrefix("/").trim().split(" ", limit = 2)
+            return listOf(AgentCommand.SlashCommand(parts[0].lowercase(), parts.getOrNull(1)?.trim().orEmpty(), rawTrim))
+        }
+
+        // Zero-API arithmetic math tool ("what is 45 * 8 + 27")
+        LocalTools.tryEvalMath(rawTrim)?.let { answer ->
+            return listOf(AgentCommand.Done(answer, "done \"$answer\""))
+        }
+
+        val cleaned = politePrefix.replace(rawTrim.trimEnd('.', '!', '।', '。'), "").trim()
         if (cleaned.isEmpty()) return null
         val lower = cleaned.lowercase()
         val cx = screenWidth / 2f
@@ -53,7 +66,22 @@ class InstantCommands {
 
         if (lower in stopPhrases) return listOf(AgentCommand.Stop("stop"))
 
-        // OpenSky Numbered Controls Overlay commands
+        // Recursive 3x3 Aiming Grid commands (Valen-Team/open-skydive)
+        if (lower in setOf("hide grid", "grid off", "grid hatao", "关闭网格", "隐藏网格")) {
+            return listOf(AgentCommand.HideGrid("hide grid"))
+        }
+        if (lower in setOf("grid click", "click grid", "tap grid", "点击网格")) {
+            return listOf(AgentCommand.GridClick("grid click"))
+        }
+        gridRegex.matchEntire(lower)?.let { m ->
+            val digits = m.groupValues[1]
+            return listOf(AgentCommand.ShowGrid(digits, "show grid $digits".trim()))
+        }
+        if (gridActive && Regex("""^[1-9]{1,4}$""").matches(lower)) {
+            return listOf(AgentCommand.ShowGrid(lower, "grid $lower"))
+        }
+
+        // Numbered Controls Overlay commands (1..48)
         if (lower in setOf("show numbers", "show the numbers", "numbers on", "number dikhao", "显示编号")) {
             return listOf(AgentCommand.ShowNumbers("show numbers"))
         }
@@ -142,7 +170,7 @@ class InstantCommands {
             var target = m.groupValues[1].trim().removeSurrounding("\"")
             if (target.endsWith(".") && !target.endsWith("..")) target = target.dropLast(1).trim()
             if (Regex("""\b(and|then|to|with|for|aur|phir)\b""", RegexOption.IGNORE_CASE).containsMatchIn(target)) {
-                return null // Multi-clause tasks go to AI loop!
+                return null
             }
             if (target.startsWith("mailto:", true) || target.startsWith("http://", true) || target.startsWith("https://", true)) {
                 return listOf(AgentCommand.OpenTarget(target, "open \"$target\""))

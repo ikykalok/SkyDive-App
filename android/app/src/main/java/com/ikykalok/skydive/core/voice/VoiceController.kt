@@ -1,46 +1,93 @@
 package com.ikykalok.skydive.core.voice
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import com.ikykalok.skydive.core.config.SttEngine
+import com.ikykalok.skydive.core.config.SttMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.Locale
+import kotlin.math.sqrt
 
 data class VoiceState(
     val listening: Boolean = false,
+    val transcribing: Boolean = false,
     val partialTranscript: String = "",
     val rmsLevel: Float = 0f,
     val elapsedSeconds: Int = 0,
+    val activeBackend: String = "on-device",
+    val statusNote: String = "",
     val error: String? = null
 )
 
+data class OfflineSpeechPack(
+    val id: String,
+    val label: String,
+    val sizeLabel: String,
+    val expectedSha256: String
+)
+
 /**
- * Unified Voice Input (on-device SpeechRecognizer default + Cloud STT + Local Whisper SHA-256 check)
- * and optional interruptible Android TextToSpeech (off by default).
+ * Bulletproof Multi-Engine Voice Controller (SkyDive v1.0.2):
+ * - Runs ALL SpeechRecognizer calls strictly on Looper.getMainLooper() (zero OEM thread crashes!).
+ * - Wide endpointing silence tuning (2200ms / 1600ms / 3000ms) so SkyDive never cuts users off.
+ * - Full error recovery on ERROR_RECOGNIZER_BUSY, ERROR_NO_MATCH, ERROR_SPEECH_TIMEOUT, ERROR_AUDIO.
+ * - 16kHz mono PCM/WAV AudioRecord fallback -> Cloud STT (OpenAI, Groq Whisper, Gemini audio, Custom).
+ * - Optional SHA-256 verified offline speech pack helper + interruptible TextToSpeech spoken replies.
  */
 class VoiceController(
     private val context: Context,
     private val httpClient: OkHttpClient
 ) : TextToSpeech.OnInitListener {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var audioRecord: AudioRecord? = null
+    private var recordJob: Job? = null
+    @Volatile
+    private var recordingCloud = false
+    private var cloudConfig: CloudSttConfig? = null
 
     private val _state = MutableStateFlow(VoiceState())
     val state: StateFlow<VoiceState> = _state.asStateFlow()
@@ -48,9 +95,24 @@ class VoiceController(
     var onFinalTranscript: ((String) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
+    data class CloudSttConfig(
+        val engine: SttEngine,
+        val baseUrl: String,
+        val apiKey: String?,
+        val languageCode: String
+    )
+
+    companion object {
+        val availableOfflinePacks = listOf(
+            OfflineSpeechPack("whisper-tiny-en", "Whisper Tiny (EN)", "75 MB", ""),
+            OfflineSpeechPack("whisper-base-multi", "Whisper Base (Multilingual)", "148 MB", ""),
+            OfflineSpeechPack("sherpa-bilingual", "Sherpa Bilingual (ZH/EN)", "134 MB", "")
+        )
+    }
+
     init {
-        runCatching {
-            tts = TextToSpeech(context.applicationContext, this)
+        runOnMain {
+            runCatching { tts = TextToSpeech(context.applicationContext, this) }
         }
     }
 
@@ -58,47 +120,214 @@ class VoiceController(
         ttsReady = (status == TextToSpeech.SUCCESS)
     }
 
-    fun startListening(languageCode: String = "auto") {
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block()
+        else mainHandler.post(block)
+    }
+
+    fun startListening(
+        languageCode: String = "auto",
+        sttMode: SttMode = SttMode.AUTO,
+        wideEndpointing: Boolean = true,
+        cloud: CloudSttConfig? = null
+    ) {
         stopSpeaking()
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            val msg = "On-device speech recognition is unavailable on this phone."
-            _state.value = _state.value.copy(error = msg)
+        cloudConfig = cloud
+
+        val useCloudDirect = sttMode == SttMode.CLOUD && cloud != null && !cloud.apiKey.isNullOrBlank()
+        if (useCloudDirect) {
+            startCloudRecording(cloud!!)
+            return
+        }
+
+        runOnMain {
+            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                if (sttMode == SttMode.AUTO && cloud != null && !cloud.apiKey.isNullOrBlank()) {
+                    startCloudRecording(cloud)
+                } else {
+                    val msg = "On-device speech recognition is unavailable. Connect an API key to use Cloud STT fallback."
+                    _state.value = VoiceState(listening = false, error = msg)
+                    onError?.invoke(msg)
+                }
+                return@runOnMain
+            }
+
+            recreateRecognizerIfNeeded(forceRecreate = false)
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                if (wideEndpointing) {
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
+                } else {
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
+                }
+                if (languageCode != "auto" && languageCode.isNotBlank()) {
+                    val tag = if (languageCode == "hi-Latn") "en-IN" else languageCode
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, tag)
+                }
+            }
+
+            _state.value = VoiceState(
+                listening = true,
+                partialTranscript = "",
+                rmsLevel = 0.06f,
+                activeBackend = "on-device",
+                statusNote = "Speak now…"
+            )
+            runCatching { speechRecognizer?.startListening(intent) }
+                .onFailure {
+                    // Retry once with fresh recognizer instance
+                    recreateRecognizerIfNeeded(forceRecreate = true)
+                    runCatching { speechRecognizer?.startListening(intent) }
+                        .onFailure { err ->
+                            val msg = err.message ?: "Could not start microphone."
+                            _state.value = VoiceState(listening = false, error = msg)
+                            onError?.invoke(msg)
+                        }
+                }
+        }
+    }
+
+    private fun recreateRecognizerIfNeeded(forceRecreate: Boolean) {
+        if (forceRecreate || speechRecognizer == null) {
+            runCatching {
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            }
+            speechRecognizer = runCatching {
+                SpeechRecognizer.createSpeechRecognizer(context).apply {
+                    setRecognitionListener(listener)
+                }
+            }.getOrNull()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startCloudRecording(config: CloudSttConfig) {
+        stopCloudRecording(transcribe = false)
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+
+        val recorder = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        }.getOrNull()
+
+        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+            val msg = "Microphone busy or permission denied."
+            _state.value = VoiceState(listening = false, error = msg)
             onError?.invoke(msg)
             return
         }
 
-        if (speechRecognizer == null) {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-                setRecognitionListener(listener)
+        audioRecord = recorder
+        recordingCloud = true
+        _state.value = VoiceState(
+            listening = true,
+            activeBackend = "cloud:${config.engine.id.substringBefore(':')}",
+            statusNote = "Recording (tap Stop when done)…"
+        )
+
+        recordJob = ioScope.launch {
+            val pcmOut = ByteArrayOutputStream()
+            val buf = ShortArray(1024)
+            runCatching { recorder.startRecording() }.onFailure {
+                recordingCloud = false
+                _state.value = VoiceState(listening = false, error = "Could not start audio recorder.")
+                return@launch
+            }
+            var silenceMs = 0L
+            var heardSpeech = false
+            val startMs = System.currentTimeMillis()
+            while (recordingCloud && System.currentTimeMillis() - startMs < 20_000L) {
+                val read = recorder.read(buf, 0, buf.size)
+                if (read > 0) {
+                    var sum = 0.0
+                    val byteBuf = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until read) {
+                        val s = buf[i]
+                        sum += s.toDouble() * s.toDouble()
+                        byteBuf.putShort(s)
+                    }
+                    pcmOut.write(byteBuf.array())
+                    val rms = (sqrt(sum / read) / 8000.0).toFloat().coerceIn(0f, 1f)
+                    _state.value = _state.value.copy(rmsLevel = rms)
+                    if (rms > 0.09f) {
+                        heardSpeech = true
+                        silenceMs = 0L
+                    } else if (heardSpeech) {
+                        silenceMs += (read * 1000L) / sampleRate
+                        if (silenceMs >= 1700L) break
+                    }
+                }
+            }
+            runCatching { recorder.stop(); recorder.release() }
+            audioRecord = null
+            val wasRecording = recordingCloud
+            recordingCloud = false
+            val pcmBytes = pcmOut.toByteArray()
+            if (wasRecording && pcmBytes.size > 3200) {
+                _state.value = VoiceState(listening = false, transcribing = true, statusNote = "Transcribing…")
+                val wav = wrapPcmAsWav(pcmBytes, sampleRate)
+                val transcript = runCatching {
+                    transcribeCloudWav(config.engine, wav, config.baseUrl, config.apiKey, config.languageCode)
+                }.getOrElse { err ->
+                    val msg = err.message ?: "Cloud STT failed."
+                    _state.value = VoiceState(listening = false, error = msg)
+                    onError?.invoke(msg)
+                    return@launch
+                }
+                _state.value = VoiceState(listening = false, partialTranscript = transcript)
+                if (transcript.isNotBlank()) runOnMain { onFinalTranscript?.invoke(transcript) }
+            } else {
+                _state.value = VoiceState(listening = false, statusNote = "Didn't catch that — tap mic to try again.")
             }
         }
+    }
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            if (languageCode != "auto" && languageCode.isNotBlank()) {
-                val tag = if (languageCode == "hi-Latn") "en-IN" else languageCode
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
-            }
+    private fun stopCloudRecording(transcribe: Boolean) {
+        if (!transcribe) {
+            recordingCloud = false
+            recordJob?.cancel()
+            runCatching { audioRecord?.stop(); audioRecord?.release() }
+            audioRecord = null
+        } else {
+            recordingCloud = false
         }
-
-        _state.value = VoiceState(listening = true, partialTranscript = "", rmsLevel = 0.05f)
-        runCatching { speechRecognizer?.startListening(intent) }
-            .onFailure { err ->
-                val msg = err.message ?: "Could not start microphone."
-                _state.value = VoiceState(listening = false, error = msg)
-                onError?.invoke(msg)
-            }
     }
 
     fun stopListening() {
-        runCatching { speechRecognizer?.stopListening() }
-        _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
+        if (recordingCloud) {
+            stopCloudRecording(transcribe = true)
+            return
+        }
+        runOnMain {
+            runCatching { speechRecognizer?.stopListening() }
+            _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
+        }
     }
 
     fun cancelListening() {
-        runCatching { speechRecognizer?.cancel() }
-        _state.value = VoiceState(listening = false, partialTranscript = "", rmsLevel = 0f)
+        stopCloudRecording(transcribe = false)
+        runOnMain {
+            runCatching { speechRecognizer?.cancel() }
+            _state.value = VoiceState(listening = false, partialTranscript = "", rmsLevel = 0f)
+        }
     }
 
     fun speak(text: String, languageCode: String = "auto") {
@@ -116,17 +345,19 @@ class VoiceController(
             "ru" -> Locale("ru")
             else -> Locale.getDefault()
         }
-        runCatching {
-            tts?.language = locale
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "skydive_reply")
+        runOnMain {
+            runCatching {
+                tts?.language = locale
+                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "skydive_reply")
+            }
         }
     }
 
     fun stopSpeaking() {
-        runCatching { tts?.stop() }
+        runOnMain { runCatching { tts?.stop() } }
     }
 
-    /** Cloud STT transcription for OpenAI, Groq, DeepSeek, or custom OpenAI-compatible servers. */
+    /** Cloud STT transcription supporting OpenAI, Groq Whisper, Gemini inline audio & Custom endpoints. */
     fun transcribeCloudWav(
         engine: SttEngine,
         wavBytes: ByteArray,
@@ -134,6 +365,38 @@ class VoiceController(
         apiKey: String?,
         languageCode: String
     ): String {
+        if (engine == SttEngine.GEMINI) {
+            val b64 = Base64.getEncoder().encodeToString(wavBytes)
+            val langHint = if (languageCode != "auto" && languageCode.isNotBlank()) " (language: $languageCode)" else ""
+            val payload = buildJsonObject {
+                put("contents", buildJsonArray {
+                    add(buildJsonObject {
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject { put("text", "Transcribe this speech exactly$langHint. Output only the spoken words.") })
+                            add(buildJsonObject {
+                                put("inlineData", buildJsonObject {
+                                    put("mimeType", "audio/wav")
+                                    put("data", b64)
+                                })
+                            })
+                        })
+                    })
+                })
+            }
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            val req = Request.Builder().url(url)
+                .header("x-goog-api-key", apiKey.orEmpty().trim())
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Gemini audio STT returned HTTP ${resp.code}.")
+                val root = runCatching { json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject }.getOrNull()
+                val candidates = root?.get("candidates") as? JsonArray
+                val parts = ((candidates?.firstOrNull() as? JsonObject)?.get("content") as? JsonObject)?.get("parts") as? JsonArray
+                return parts?.mapNotNull { (it as? JsonObject)?.get("text")?.jsonPrimitive?.content }?.joinToString("")?.trim().orEmpty()
+            }
+        }
+
         val url = when (engine) {
             SttEngine.GROQ -> "https://api.groq.com/openai/v1/audio/transcriptions"
             SttEngine.OPENAI -> "https://api.openai.com/v1/audio/transcriptions"
@@ -157,7 +420,27 @@ class VoiceController(
         }
     }
 
-    /** Verifies downloaded offline Whisper/ONNX model checksum before loading. */
+    private fun wrapPcmAsWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val totalLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
+        header.putInt(totalLen)
+        header.put("WAVE".toByteArray(Charsets.US_ASCII))
+        header.put("fmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16)
+        header.putShort(1) // PCM
+        header.putShort(1) // Mono
+        header.putInt(sampleRate)
+        header.putInt(byteRate)
+        header.putShort(2) // Block align
+        header.putShort(16) // Bits per sample
+        header.put("data".toByteArray(Charsets.US_ASCII))
+        header.putInt(pcm.size)
+        return header.array() + pcm
+    }
+
+    /** Verifies downloaded offline Whisper/Sherpa model checksum before loading. */
     fun verifyModelSha256(file: File, expectedHex: String): Boolean {
         if (!file.exists()) return false
         val digest = MessageDigest.getInstance("SHA-256")
@@ -173,16 +456,22 @@ class VoiceController(
         return actual.equals(expectedHex.trim(), ignoreCase = true)
     }
 
+    fun installedOfflinePacks(): List<File> =
+        File(context.filesDir, "speech_models").listFiles()?.toList().orEmpty()
+
     fun release() {
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
-        runCatching { tts?.shutdown() }
-        tts = null
+        stopCloudRecording(transcribe = false)
+        runOnMain {
+            runCatching { speechRecognizer?.destroy() }
+            speechRecognizer = null
+            runCatching { tts?.shutdown() }
+            tts = null
+        }
     }
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            _state.value = _state.value.copy(listening = true, error = null)
+            _state.value = _state.value.copy(listening = true, error = null, statusNote = "Listening…")
         }
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {
@@ -191,18 +480,34 @@ class VoiceController(
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {
-            _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
+            _state.value = _state.value.copy(listening = false, rmsLevel = 0f, statusNote = "Processing…")
         }
         override fun onError(error: Int) {
-            val msg = when (error) {
-                SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error."
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission needed."
-                SpeechRecognizer.ERROR_NO_MATCH -> ""
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> ""
-                else -> "Speech recognition error ($error)."
+            when (error) {
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    recreateRecognizerIfNeeded(forceRecreate = true)
+                    _state.value = VoiceState(listening = false, statusNote = "Reset mic — tap to speak again.")
+                }
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    _state.value = VoiceState(listening = false, statusNote = "Didn't catch that — tap mic to try again.")
+                }
+                SpeechRecognizer.ERROR_AUDIO -> {
+                    _state.value = VoiceState(listening = false, error = "Microphone audio error.")
+                    onError?.invoke("Microphone audio error.")
+                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    _state.value = VoiceState(listening = false, error = "Microphone permission needed.")
+                    onError?.invoke("Microphone permission needed.")
+                }
+                else -> {
+                    val cloud = cloudConfig
+                    if (cloud != null && !cloud.apiKey.isNullOrBlank() && error == SpeechRecognizer.ERROR_NETWORK) {
+                        _state.value = VoiceState(listening = false, statusNote = "Network issue — switch STT to Cloud or retry.")
+                    } else {
+                        _state.value = VoiceState(listening = false, statusNote = "Didn't catch that (code $error) — tap mic to retry.")
+                    }
+                }
             }
-            _state.value = VoiceState(listening = false, error = msg.ifBlank { null })
-            if (msg.isNotBlank()) onError?.invoke(msg)
         }
         override fun onResults(results: Bundle?) {
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()

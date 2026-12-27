@@ -23,10 +23,15 @@ sealed class AgentCommand(val raw: String, val isMutating: Boolean, val isGuideA
     data class OpenTarget(val target: String, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class SystemAction(val action: String, val rawLine: String) : AgentCommand(rawLine, true, false)
 
-    // OpenSky Numbered Controls & Close-Up Inspection
+    // Valen/OpenSky Numbered Controls, Recursive 3x3 Aiming Grid & Close-Up Inspection
     data class ShowNumbers(val rawLine: String) : AgentCommand(rawLine, false, true)
     data class HideNumbers(val rawLine: String) : AgentCommand(rawLine, false, true)
+    data class ShowGrid(val digits: String, val rawLine: String) : AgentCommand(rawLine, false, true)
+    data class GridClick(val rawLine: String) : AgentCommand(rawLine, true, false)
+    data class HideGrid(val rawLine: String) : AgentCommand(rawLine, false, true)
     data class InspectRegion(val x: Float, val y: Float, val w: Float, val h: Float, val rawLine: String) : AgentCommand(rawLine, false, true)
+    data class CalendarDraft(val title: String, val rawLine: String) : AgentCommand(rawLine, false, true)
+    data class SlashCommand(val name: String, val arg: String, val rawLine: String) : AgentCommand(rawLine, false, true)
 
     // Guide / Visual annotations
     data class PointElement(val id: Int, val label: String, val rawLine: String) : AgentCommand(rawLine, false, true)
@@ -49,6 +54,7 @@ object CommandParser {
     private val bulletPrefix = Regex("""^(?:[-*•]|\d+[.)])\s+""")
     private val thinkBlockRegex = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
     private val toolTagRegex = Regex("""</?(?:tool_call|function_call|xml)[^>]*>""", RegexOption.IGNORE_CASE)
+    private val gridDigitsRegex = Regex("""^(?:show\s+grid|grid)\s*([1-9]*)$""", RegexOption.IGNORE_CASE)
 
     /** OpenSky clean output guard: never show raw JSON/XML tool tags on HUD. */
     fun cleanDisplayText(raw: String): String {
@@ -65,6 +71,14 @@ object CommandParser {
         line = bulletPrefix.replace(line, "").trim().trim('`').trim()
         if (line.isEmpty()) return null
 
+        // Local slash commands
+        if (line.startsWith("/")) {
+            val parts = line.removePrefix("/").trim().split(" ", limit = 2)
+            val name = parts[0].lowercase()
+            val arg = parts.getOrNull(1)?.trim().orEmpty()
+            return AgentCommand.SlashCommand(name, arg, line)
+        }
+
         val lower = line.lowercase()
         val quoted = quotedRegex.find(line)?.let { m ->
             m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }
@@ -79,6 +93,13 @@ object CommandParser {
             lower == "clear" -> AgentCommand.ClearOverlay(line)
             lower == "show numbers" || lower == "numbers on" -> AgentCommand.ShowNumbers(line)
             lower == "hide numbers" || lower == "numbers off" -> AgentCommand.HideNumbers(line)
+            lower == "hide grid" || lower == "grid off" -> AgentCommand.HideGrid(line)
+            lower == "grid click" || lower == "click grid" -> AgentCommand.GridClick(line)
+            gridDigitsRegex.matches(lower) -> {
+                val digits = gridDigitsRegex.matchEntire(lower)?.groupValues?.getOrNull(1).orEmpty()
+                AgentCommand.ShowGrid(digits, line)
+            }
+            lower.startsWith("calendar ") -> AgentCommand.CalendarDraft(quoted ?: line.substring(9).trim(), line)
             lower.startsWith("inspect ") && numbers.size >= 4 -> AgentCommand.InspectRegion(numbers[0], numbers[1], numbers[2], numbers[3], line)
             lower.startsWith("say ") -> AgentCommand.Say(cleanDisplayText(quoted ?: line.substring(4).trim()), line)
             lower.startsWith("done") -> AgentCommand.Done(cleanDisplayText(quoted ?: line.removePrefix("done").trim()), line)
@@ -119,7 +140,8 @@ object CommandParser {
     fun isAllowedInMode(cmd: AgentCommand, mode: ExecutionMode): Boolean = when (mode) {
         ExecutionMode.GUIDE -> cmd.isGuideAllowed
         ExecutionMode.WATCH -> cmd.isGuideAllowed
-        else -> true
+        ExecutionMode.DRY_RUN -> true // Dry-run previews arrow safely without mutating the phone!
+        ExecutionMode.AUTO, ExecutionMode.DRIVE -> true
     }
 }
 

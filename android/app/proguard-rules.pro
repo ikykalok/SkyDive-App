@@ -1,4 +1,4 @@
-# Bulletproof R8 / ProGuard rules for SkyDive v1.0.1 Release APKs
+# Bulletproof R8 / ProGuard rules for SkyDive v1.0.2 Release APKs
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod, SourceFile, LineNumberTable
 -renamesourcefileattribute SourceFile
 -dontnote kotlinx.serialization.AnnotationsKt
@@ -45,6 +45,14 @@
 -dontwarn okio.**
 -dontwarn javax.annotation.**
 -keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase
+
+# Google ML Kit Text Recognition (Latin + Devanagari on-device OCR)
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.** { *; }
+-keep class com.google.android.odml.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn com.google.android.odml.**
 
 # Android Framework Components, Compose & FileProvider
 -keep class androidx.core.content.FileProvider { *; }
