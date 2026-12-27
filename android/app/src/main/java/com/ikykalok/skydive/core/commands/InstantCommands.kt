@@ -16,7 +16,7 @@ class InstantCommands {
         private val politePrefix = Regex("""^(?:please\s+|hey\s+skydive[,\s]+|skydive[,\s]+|can\s+you\s+|could\s+you\s+)+""", RegexOption.IGNORE_CASE)
         private val scrollRegex = Regex("""^(?:scroll|go|swipe)\s+(up|down|neeche|niche|upar|ooper)(?:\s+(?:by\s+)?(\d{1,2})|\s+(a\s+(?:little\s+)?bit|a\s+little|thoda|more|a\s+lot))?$""", RegexOption.IGNORE_CASE)
         private val scrollReverseRegex = Regex("""^(neeche|niche|upar|ooper|up|down)\s+(?:scroll|swipe|karo|jao)$""", RegexOption.IGNORE_CASE)
-        private val repeatRegex = Regex("""^(again|once\s+more|one\s+more\s+time|keep\s+scrolling|aur|phir\s+se|a\s+(?:little|tiny)\s+bit\s+more|thoda\s+aur)$""", RegexOption.IGNORE_CASE)
+        private val repeatRegex = Regex("""^(again|once\s+more|one\s+more\s+time|keep\s+scrolling|aur|phir\s+se|a\s+(?:little|tiny)(?:\s+bit)?\s+more|thoda\s+aur)$""", RegexOption.IGNORE_CASE)
         private val openRegex = Regex("""^(?:open|launch|kholo|start)\s+(.+)$""", RegexOption.IGNORE_CASE)
         private val typeRegex = Regex("""^(?:type|write|likho)\s+(.+)$""", RegexOption.IGNORE_CASE)
         private val domainRegex = Regex("""^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:[/?#].*)?$""")
