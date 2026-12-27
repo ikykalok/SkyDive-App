@@ -9,6 +9,9 @@
 ## 🚀 New Features
 - feat: SkyDive v1.0.4 permanent 401 fix, Set-of-Mark vision, Verify AI Brain, UtteranceStitcher & VAD
 
+## 🛠️ Fixes & Platform Stability
+- fix(test): allow atomic scroll instant commands while keeping compound prompts in planner
+
 ## 🔒 Security & Seamless Updates
 - Signed with SkyDive's permanent release keystore (SHA-256 verified).
 - Monotonic `versionCode` guarantees `SkyDive-v1.0.4.apk` installs straight over previous releases without uninstalling.
