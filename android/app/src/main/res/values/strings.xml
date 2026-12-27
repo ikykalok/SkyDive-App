@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyDive</string>
+    <string name="accessibility_service_label">SkyDive Screen Control</string>
+    <string name="accessibility_service_description">Allows SkyDive to read visible controls, act on buttons/fields when you ask, and listen for the Volume Down double-press stop shortcut. Password field text is never read or sent.</string>
+    <string name="tile_label">SkyDive</string>
+    <string name="notif_channel_name">SkyDive Active Session</string>
+    <string name="notif_channel_desc">Shown while SkyDive is listening or acting on your screen. Tap Stop at any time.</string>
+    <string name="notif_stop">Stop</string>
+</resources>

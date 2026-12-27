@@ -1,0 +1,382 @@
+# Unified Multi-Platform Build & Auto-Release Pipeline for SkyDive (com.ikykalok.SkyDive)
+# - Priority #1: Signed Android Release APK (permanent keystore, monotonic versionCode, zero uninstall updates)
+# - Cross-platform desktop builds: Windows, macOS, Linux (never block the Android APK release)
+# - Automatic version bumping, structured RELEASE_NOTES.md & CHANGELOG.md updates, SHA256SUMS.txt
+name: SkyDive Multi-Platform Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump mode"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - none
+
+permissions:
+  contents: write
+
+concurrency:
+  group: skydive-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Prepare Release & Notes
+    runs-on: ubuntu-latest
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      !contains(github.event.head_commit.message, '[skip ci]') &&
+      !contains(github.event.head_commit.message, '[release-bot]')
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      release_title: ${{ steps.meta.outputs.release_title }}
+      apk_name: ${{ steps.meta.outputs.apk_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve version, monotonic versionCode, and release notes
+        id: meta
+        env:
+          BUMP_MODE: ${{ inputs.bump || 'auto' }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          git fetch --tags --force
+          RAW_VER="$(cat VERSION 2>/dev/null || echo '1.0.0')"
+          VER="$(printf '%s' "$RAW_VER" | tr -d '[:space:]' | sed 's/^v//')"
+          [ -n "$VER" ] || VER="1.0.0"
+
+          bump_semver() {
+            local v="$1" mode="$2"
+            local maj min pat
+            IFS='.' read -r maj min pat <<< "$v"
+            maj="${maj:-1}"; min="${min:-0}"; pat="${pat:-0}"
+            case "$mode" in
+              major) maj=$((maj + 1)); min=0; pat=0 ;;
+              minor) min=$((min + 1)); pat=0 ;;
+              *) pat=$((pat + 1)) ;;
+            esac
+            echo "${maj}.${min}.${pat}"
+          }
+
+          if [ "$BUMP_MODE" = "patch" ] || [ "$BUMP_MODE" = "minor" ] || [ "$BUMP_MODE" = "major" ]; then
+            VER="$(bump_semver "$VER" "$BUMP_MODE")"
+          fi
+
+          # Ensure tag does not already exist (auto-bump patch on subsequent pushes to main)
+          if [ "$BUMP_MODE" != "none" ]; then
+            while git rev-parse "v${VER}" >/dev/null 2>&1; do
+              VER="$(bump_semver "$VER" "patch")"
+            done
+          fi
+
+          IFS='.' read -r MAJ MIN PAT <<< "$VER"
+          SEMVER_CODE=$(( MAJ * 1000000 + MIN * 10000 + PAT * 100 ))
+          RUN_CODE=$(( 1000000 + RUN_NUMBER ))
+          if [ "$RUN_CODE" -gt "$SEMVER_CODE" ]; then
+            VCODE="$RUN_CODE"
+          else
+            VCODE="$(( SEMVER_CODE + (RUN_NUMBER % 99) ))"
+          fi
+
+          echo "$VER" > VERSION
+          python3 scripts/update_release_notes.py --version "$VER" --output "$RUNNER_TEMP/release_body.md"
+
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "release_title=SkyDive v${VER}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=SkyDive-v${VER}.apk" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VCODE" >> "$GITHUB_OUTPUT"
+          echo "Prepared SkyDive v${VER} (versionCode=${VCODE})"
+
+      - name: Commit updated VERSION, RELEASE_NOTES.md, CHANGELOG.md
+        run: |
+          if ! git diff --quiet VERSION RELEASE_NOTES.md CHANGELOG.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add VERSION RELEASE_NOTES.md CHANGELOG.md
+            git commit -m "chore(release): SkyDive v${{ steps.meta.outputs.version }} [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main || echo "::warning::Could not push release notes commit back to main"
+          fi
+
+      - name: Upload release notes body artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-body
+          path: ${{ runner.temp }}/release_body.md
+          if-no-files-found: error
+
+  build-android-apk:
+    name: Build Signed Android APK
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Strict permanent signing secrets check (fail-fast)
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PW: ${{ secrets.KEYSTORE_PASSWORD }}
+          K_ALIAS: ${{ secrets.KEY_ALIAS }}
+          K_PW: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -z "$KS_B64" ] && MISSING="$MISSING KEYSTORE_BASE64"
+          [ -z "$KS_PW" ] && MISSING="$MISSING KEYSTORE_PASSWORD"
+          [ -z "$K_ALIAS" ] && MISSING="$MISSING KEY_ALIAS"
+          [ -z "$K_PW" ] && MISSING="$MISSING KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required permanent release signing secrets:$MISSING"
+            echo "::error::Refusing to fall back to a random or debug keystore."
+            exit 1
+          fi
+          echo "All 4 permanent signing secrets verified present."
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 & Build Tools 35.0.0
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Decode and verify permanent release keystore
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PW: ${{ secrets.KEYSTORE_PASSWORD }}
+          K_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          printf '%s' "$KS_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/skydive-release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/skydive-release.jks" -storepass "$KS_PW" -alias "$K_ALIAS" >/dev/null
+          echo "Permanent keystore decoded and verified OK."
+
+      - name: Set up Gradle 8.11.1 with caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run Android Kotlin unit tests
+        env:
+          GRADLE_OPTS: "-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dorg.gradle.daemon=false"
+        run: gradle -p android :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build signed Release APK
+        env:
+          GRADLE_OPTS: "-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dorg.gradle.daemon=false"
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle -p android :app:assembleRelease --no-daemon --stacktrace \
+            -PskydiveVersionName="${{ needs.prepare-release.outputs.version }}" \
+            -PskydiveVersionCode="${{ needs.prepare-release.outputs.version_code }}" \
+            -PskydiveKeystoreFile="$RUNNER_TEMP/skydive-release.jks" \
+            -PskydiveKeystorePassword="$KEYSTORE_PASSWORD" \
+            -PskydiveKeyAlias="$KEY_ALIAS" \
+            -PskydiveKeyPassword="$KEY_PASSWORD" \
+            -PrequireReleaseSigning=true
+
+      - name: Verify APK signature, metadata, and package checksum
+        run: |
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Signed release APK not found at $APK_SRC"
+            exit 1
+          fi
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          echo "=== apksigner verify ==="
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK_SRC"
+          echo "=== aapt2 badging ==="
+          "$BUILD_TOOLS/aapt2" dump badging "$APK_SRC" | head -n 12
+
+          mkdir -p "$RUNNER_TEMP/android-dist"
+          APK_NAME="${{ needs.prepare-release.outputs.apk_name }}"
+          cp "$APK_SRC" "$RUNNER_TEMP/android-dist/${APK_NAME}"
+          cd "$RUNNER_TEMP/android-dist"
+          sha256sum "${APK_NAME}" > android.sha256
+          ls -lh "${APK_NAME}" android.sha256
+          cat android.sha256
+
+      - name: Cleanup keystore from runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/skydive-release.jks"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: |
+            ${{ runner.temp }}/android-dist/${{ needs.prepare-release.outputs.apk_name }}
+            ${{ runner.temp }}/android-dist/android.sha256
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux Client
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Run Python core provider tests
+        run: python3 -m unittest tests/test_freellmapi.py tests/test_universal_providers.py -v
+      - name: Build Linux client binary
+        run: |
+          cargo build --release --manifest-path clients/Cargo.toml -p freefall-linux
+          mkdir -p "$RUNNER_TEMP/linux-dist"
+          OUT="SkyDive-Linux-v${{ needs.prepare-release.outputs.version }}-x86_64.tar.gz"
+          tar -czf "$RUNNER_TEMP/linux-dist/${OUT}" -C clients/target/release freefall-linux
+          cd "$RUNNER_TEMP/linux-dist"
+          sha256sum "${OUT}" > linux.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: ${{ runner.temp }}/linux-dist/*
+          if-no-files-found: warn
+
+  build-windows:
+    name: Build Windows Client
+    needs: prepare-release
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Run Python core provider tests
+        run: python -m unittest tests/test_freellmapi.py tests/test_universal_providers.py -v
+      - name: Build Windows client binary & zip
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path clients/Cargo.toml -p freefall-windows
+          $dist = "$env:RUNNER_TEMP\windows-dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $outName = "SkyDive-Windows-v${{ needs.prepare-release.outputs.version }}-x64.zip"
+          Compress-Archive -Path "clients\target\release\freefall-windows.exe" -DestinationPath "$dist\$outName" -Force
+          $hash = (Get-FileHash "$dist\$outName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $outName" | Set-Content -Path "$dist\windows.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/windows-dist/*
+          if-no-files-found: warn
+
+  build-macos:
+    name: Build macOS Client
+    needs: prepare-release
+    runs-on: macos-14
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python core provider tests
+        run: python3 -m unittest tests/test_freellmapi.py tests/test_universal_providers.py -v
+      - name: Build macOS Swift package release
+        run: |
+          swift build --package-path app -c release
+          mkdir -p "$RUNNER_TEMP/macos-dist"
+          OUT="SkyDive-macOS-v${{ needs.prepare-release.outputs.version }}-arm64.tar.gz"
+          tar -czf "$RUNNER_TEMP/macos-dist/${OUT}" -C app/.build/release FreefallApp
+          cd "$RUNNER_TEMP/macos-dist"
+          shasum -a 256 "${OUT}" > macos.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: ${{ runner.temp }}/macos-dist/*
+          if-no-files-found: warn
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare-release
+      - build-android-apk
+      - build-linux
+      - build-windows
+      - build-macos
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.build-android-apk.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/all-artifacts
+
+      - name: Assemble release assets and unified SHA256SUMS.txt
+        run: |
+          mkdir -p "$RUNNER_TEMP/final-release"
+          find "$RUNNER_TEMP/all-artifacts" -type f \( -name "*.apk" -o -name "*.zip" -o -name "*.tar.gz" -o -name "*.dmg" -o -name "*.msi" -o -name "*.AppImage" \) -exec cp {} "$RUNNER_TEMP/final-release/" \;
+          cat "$RUNNER_TEMP/all-artifacts"/*/*.sha256 > "$RUNNER_TEMP/final-release/SHA256SUMS.txt" 2>/dev/null || true
+          cp "$RUNNER_TEMP/all-artifacts/release-notes-body/release_body.md" "$RUNNER_TEMP/release_body.md"
+          if [ -s "$RUNNER_TEMP/final-release/SHA256SUMS.txt" ]; then
+            {
+              echo ""
+              echo "### Verified SHA-256 Checksums"
+              echo '```text'
+              cat "$RUNNER_TEMP/final-release/SHA256SUMS.txt"
+              echo '```'
+            } >> "$RUNNER_TEMP/release_body.md"
+          fi
+          ls -lh "$RUNNER_TEMP/final-release"
+
+      - name: Publish Official GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          name: ${{ needs.prepare-release.outputs.release_title }}
+          body_path: ${{ runner.temp }}/release_body.md
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          files: ${{ runner.temp }}/final-release/*

@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 5-bar stationery waveform mark: 4 primary ink bars + 1 deep forest teal center-right bar -->
+    <path
+        android:fillColor="#2A2825"
+        android:pathData="M30,46a4,4 0 0,1 8,0v16a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#2A2825"
+        android:pathData="M42,36a4,4 0 0,1 8,0v36a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#034F46"
+        android:pathData="M54,28a4,4 0 0,1 8,0v52a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#2A2825"
+        android:pathData="M66,38a4,4 0 0,1 8,0v32a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#2A2825"
+        android:pathData="M78,47a4,4 0 0,1 8,0v14a4,4 0 0,1 -8,0z" />
+</vector>

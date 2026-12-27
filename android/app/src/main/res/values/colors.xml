@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="paper_bg">#ECE7DC</color>
+    <color name="paper_soft">#EFEADF</color>
+    <color name="paper_elevated">#FAF8F0</color>
+    <color name="panel_bg">#E2DCCF</color>
+    <color name="ink_primary">#2A2825</color>
+    <color name="ink_muted">#6B6458</color>
+    <color name="accent_teal">#034F46</color>
+    <color name="accent_teal_hover">#0B6B5E</color>
+    <color name="accent_plum">#5E224A</color>
+    <color name="accent_amber">#F0AE39</color>
+    <color name="accent_cream">#FFFFEB</color>
+    <color name="accent_blush">#F4DCE2</color>
+    <color name="error_crimson">#9C241E</color>
+    <color name="error_coral">#E26A65</color>
+</resources>

@@ -1,0 +1,41 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.log
+runs/
+# Kept: the recorded real-model run of the macOS suite (scripts/e2e_suite.py --results).
+!/runs/
+/runs/*
+!/runs/macos-real/
+.scratch/
+.tools/
+clients/windows/packaging/out/
+.DS_Store
+Thumbs.db
+*.egg-info/
+build/
+dist/
+target/
+.pytest_cache/
+*.sqlite
+
+# Android build outputs & local IDE state
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.apk
+*.aab
+
+# STRICT: Never commit signing keystores, credentials, or backups
+*.jks
+*.keystore
+*.p12
+*.pem
+*keystore-backup*
+*credentials*.txt
+release_body.md
