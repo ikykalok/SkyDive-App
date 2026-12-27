@@ -9,15 +9,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 
 data class DetectionResult(
@@ -35,23 +29,25 @@ data class DetectionResult(
     val fixHint: String = ""
 ) {
     fun summaryBadge(): String = if (ok) {
-        val cap = if (supportsVision) "Vision + Actions Ready" else "Accessibility Fast Mode"
-        "Connected to $displayName • $modelId ($cap) • ${latencyMs}ms"
+        val cap = if (supportsVision) "Vision + SoM Ready" else "Accessibility Fast Mode"
+        "✓ Connected & Verified: $displayName • $modelId ($cap) • ${latencyMs}ms"
     } else {
         error.ifBlank { "Connection failed" }
     }
 }
 
 /**
- * 1-Box Universal API Auto-Detector & Live Ping Verifier (SkyDive v1.0.1).
- * User simply pastes ANY API key (Google, NVIDIA, Anthropic, OpenAI, DeepSeek,
- * xAI, OpenRouter, Groq, Mistral, Together, Moonshot, Qwen, Cohere, Cerebras,
- * Fireworks, SambaNova, DeepInfra, SiliconFlow, Zhipu, Hugging Face, etc.)
- * and taps Connect — ZERO Base URL fields required!
+ * 1-Box Universal API Auto-Detector & Real Completion Verifier (`SkyDive v1.0.4`):
+ * CRITICAL FIXES FOR `Invalid openrouter API key (HTTP 401)`:
+ * 1. OpenRouter `GET /models` is public & unauthenticated (returns 200 even on bogus keys!).
+ *    We now explicitly verify OpenRouter via authenticated `GET /auth/key` BEFORE picking models.
+ * 2. In BOTH deterministic and ambiguous detection, we NEVER trust `/models` alone and NEVER
+ *    return `ok = true` without a REAL authenticated `POST` completion via `LlmClient.verifyCompletion(...)`!
+ * 3. Strictly sanitizes pasted keys via `SecretRedactor.sanitizeApiKey()` (spaces, newlines, quotes, Bearer).
+ * 4. Distinct clear error reporting for 401 vs 402 (credits) vs 403 vs 404 vs 429.
  */
 object ApiAutoDetector {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private val prefixMap: List<Pair<String, String>> = listOf(
         "AIza" to "gemini",
@@ -71,10 +67,10 @@ object ApiAutoDetector {
         "sk-svcacct-" to "openai"
     )
 
+    // Note: providers with authenticated `/models` are probed first; OpenRouter uses `/auth/key`!
     private val ambiguousCandidates: List<String> = listOf(
         "openai",
         "deepseek",
-        "openrouter",
         "together",
         "mistral",
         "moonshot",
@@ -87,7 +83,8 @@ object ApiAutoDetector {
         "fireworks",
         "cerebras",
         "groq",
-        "nvidia"
+        "nvidia",
+        "openrouter"
     )
 
     private val portMap = mapOf(
@@ -102,7 +99,7 @@ object ApiAutoDetector {
         val cleanUrl = baseUrl.trim()
         if (cleanUrl.isNotEmpty()) {
             val normalized = if ("://" in cleanUrl) cleanUrl else "http://$cleanUrl"
-            val parsed = normalized.toHttpUrlOrNull()
+            val parsed = normalized.toHttpUrlOrNullOrFallback(normalized)
             if (parsed != null) {
                 portMap[parsed.port]?.let { return it }
                 val host = parsed.host.lowercase()
@@ -133,10 +130,13 @@ object ApiAutoDetector {
             }
             return "openai-compatible"
         }
-        val key = apiKey.replace("\n", "").replace("\r", "").trim()
+        val key = SecretRedactor.sanitizeApiKey(apiKey)
         if (key.isEmpty()) return null
         return prefixMap.firstOrNull { key.startsWith(it.first) }?.second
     }
+
+    private fun String.toHttpUrlOrNullOrFallback(raw: String): okhttp3.HttpUrl? =
+        okhttp3.HttpUrl.Companion.run { raw.toHttpUrlOrNull() }
 
     /** Picks the best actually-available fast model from a live /models list. */
     fun pickBestModel(providerId: String, models: List<String>, fallback: String): Pair<String, Boolean> {
@@ -145,14 +145,21 @@ object ApiAutoDetector {
             val l = m.lowercase()
             l.contains("embed") || l.contains("whisper") || l.contains("tts") ||
                 l.contains("dall-e") || l.contains("imagen") || l.contains("moderation") ||
-                l.contains("rerank") || l == "fusion" || l.startsWith("fusion:")
+                l.contains("rerank") || l == "fusion" || l.startsWith("fusion:") || l == "openrouter/auto"
         }.ifEmpty { models }
 
         val preferredTokens = when (providerId) {
             "gemini" -> listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro", "gemini-1.5-flash")
             "anthropic" -> listOf("claude-sonnet-4", "claude-3-5-sonnet", "claude-3-5-haiku", "claude-3-haiku")
             "openai" -> listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o", "gpt-4.1")
-            "openrouter" -> listOf("google/gemini-2.5-flash", "anthropic/claude-3.5-haiku", "openai/gpt-4o-mini", "meta-llama/llama-4-scout")
+            "openrouter" -> listOf(
+                "google/gemini-2.5-flash",
+                "openai/gpt-4o-mini",
+                "anthropic/claude-3.5-haiku",
+                "google/gemini-2.0-flash-001",
+                "qwen/qwen2.5-vl-72b-instruct",
+                "meta-llama/llama-4-scout"
+            )
             "groq" -> listOf("llama-4-scout", "llama-4-maverick", "llama-3.3-70b", "qwen")
             "nvidia" -> listOf("llama-4-maverick", "llama-4-scout", "llama-3.2-90b-vision", "llama-3.3-70b", "qwen")
             "deepseek" -> listOf("deepseek-chat", "deepseek-v3", "deepseek-reasoner")
@@ -172,7 +179,12 @@ object ApiAutoDetector {
     fun supportsVisionHeuristic(providerId: String, modelId: String): Boolean {
         val m = modelId.lowercase()
         if (providerId in setOf("deepseek", "cerebras", "perplexity")) return false
-        if (providerId in setOf("gemini", "anthropic", "openai", "openrouter", "freellmapi")) return true
+        if (providerId in setOf("gemini", "anthropic", "openai", "freellmapi")) return true
+        if (providerId == "openrouter") {
+            return m.contains("gemini") || m.contains("gpt-4o") || m.contains("gpt-4.1") ||
+                m.contains("claude") || m.contains("vision") || m.contains("-vl") ||
+                m.contains("llama-4") || m.contains("pixtral") || m.contains("grok-2-vision")
+        }
         return m.contains("vision") || m.contains("-vl") || m.contains("vl-") ||
             m.contains("pixtral") || m.contains("4o") || m.contains("gemini") ||
             m.contains("claude") || m.contains("llama-4") || m.contains("gemma-3") ||
@@ -184,13 +196,14 @@ object ApiAutoDetector {
         apiKey: String,
         baseUrl: String = ""
     ): DetectionResult = withContext(Dispatchers.IO) {
-        val key = apiKey.replace("\n", "").replace("\r", "").trim()
+        val key = SecretRedactor.sanitizeApiKey(apiKey)
         val url = normalizeUrl(baseUrl)
         val hint = detectHint(key, url)
+        val llm = LlmClient(client)
 
         if (hint != null) {
             val spec = ProviderRegistry.byId(hint) ?: ProviderRegistry.byId("openai-compatible")!!
-            return@withContext probeAndPing(client, spec, key, url)
+            return@withContext probeAndVerifyCompletion(client, llm, spec, key, url, quickProbe = false)
         }
 
         if (key.isEmpty() && url.isEmpty()) {
@@ -201,34 +214,37 @@ object ApiAutoDetector {
             )
         }
 
-        // Parallel concurrent probe across all ambiguous providers (6s cap!)
+        // Parallel authenticated probe across ambiguous providers (9s cap!)
         val candidates = ambiguousCandidates.mapNotNull { ProviderRegistry.byId(it) }
-        val results = withTimeoutOrNull(7_000L) {
+        val results = withTimeoutOrNull(9_000L) {
             coroutineScope {
                 candidates.map { spec ->
-                    async { probeAndPing(client, spec, key, "", quickProbe = true) }
+                    async { probeAndVerifyCompletion(client, llm, spec, key, "", quickProbe = true) }
                 }.awaitAll()
             }
         } ?: emptyList()
 
+        // ONLY accept providers whose authenticated completion / auth check truly succeeded!
         results.firstOrNull { it.ok }
-            ?: results.firstOrNull { it.error.contains("429") }
+            ?: results.firstOrNull { it.error.contains("402") || it.error.contains("429") }
+            ?: results.firstOrNull { it.error.contains("401") && results.none { r -> r.ok } }?.takeIf { results.count { r -> !r.error.contains("Unreachable") } == 1 }
             ?: DetectionResult(
                 ok = false,
                 providerId = "",
                 displayName = "Unrecognized Key",
                 baseUrl = "",
-                error = "Could not verify this API key on any supported provider.",
-                fixHint = "Check that the full key was pasted without extra spaces, or check your internet."
+                error = "Could not verify this API key (${SecretRedactor.maskKeyPreview(key)}) on any provider.",
+                fixHint = "Check that the key is active, has no extra text, and your phone has internet."
             )
     }
 
-    private suspend fun probeAndPing(
+    private suspend fun probeAndVerifyCompletion(
         client: OkHttpClient,
+        llm: LlmClient,
         spec: ProviderSpec,
         apiKey: String,
         overrideUrl: String,
-        quickProbe: Boolean = false
+        quickProbe: Boolean
     ): DetectionResult {
         val url = normalizeUrl(overrideUrl.ifBlank { spec.defaultBaseUrl })
         val t0 = System.nanoTime()
@@ -245,13 +261,23 @@ object ApiAutoDetector {
         if (spec.id == "freellmapi") {
             return try {
                 val curated = FreeLlmApiAdapter.probe(client, url, apiKey.ifBlank { null })
-                val ms = (System.nanoTime() - t0) / 1_000_000L
                 val model = curated.defaultPlanner.substringAfter(':', "auto:smart")
+                // Verify real completion!
+                val pingRes = llm.verifyCompletion("freellmapi", model, url, apiKey)
+                if (pingRes.isFailure) {
+                    val err = pingRes.exceptionOrNull()?.message ?: "FreeLLMAPI completion failed"
+                    return DetectionResult(
+                        ok = false, providerId = "freellmapi", displayName = "FreeLLMAPI", baseUrl = url,
+                        error = SecretRedactor.redact(err, listOf(apiKey)),
+                        fixHint = "Check FreeLLMAPI key and running server."
+                    )
+                }
+                val ms = (System.nanoTime() - t0) / 1_000_000L
                 DetectionResult(
                     ok = true, providerId = "freellmapi", displayName = "FreeLLMAPI",
                     baseUrl = url, modelId = model, plannerSpec = curated.defaultPlanner,
                     supportsVision = true, latencyMs = ms, availableModels = curated.allModels,
-                    message = "Ready (${curated.routers.size} routers, ${curated.pinned.size} models)."
+                    message = "Verified (${curated.routers.size} routers, ${curated.pinned.size} models)."
                 )
             } catch (e: FreeLlmApiException) {
                 DetectionResult(
@@ -269,11 +295,38 @@ object ApiAutoDetector {
             )
         }
 
+        // CRITICAL OPENROUTER FIX: verify auth against GET /auth/key BEFORE trusting public /models!
+        if (spec.id == "openrouter") {
+            val authReq = Request.Builder()
+                .url("$url/auth/key")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer $apiKey")
+                .header("HTTP-Referer", "https://github.com/ikykalok/SkyDive-App")
+                .header("X-Title", "SkyDive")
+                .get()
+                .build()
+            val authCode = runCatching {
+                client.newCall(authReq).execute().use { it.code to it.body?.string().orEmpty() }
+            }.getOrElse { e ->
+                return DetectionResult(
+                    ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
+                    error = if (quickProbe) "Unreachable" else "Network error checking OpenRouter: ${SecretRedactor.redact(e.message.orEmpty(), listOf(apiKey))}"
+                )
+            }
+            if (authCode.first != 200) {
+                return DetectionResult(
+                    ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
+                    error = LlmClient.formatHttpError(authCode.first, "openrouter", spec.defaultPlanner, authCode.second, apiKey),
+                    fixHint = "Create or copy an active OpenRouter key from openrouter.ai/keys."
+                )
+            }
+        }
+
+        // Step 1: Fetch live catalog (tolerate restricted /models if real completion succeeds)
         val modelsReq = buildModelsRequest(spec, url, apiKey)
         val modelsResult = runCatching {
             client.newCall(modelsReq).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) return@use Pair(resp.code, emptyList<String>())
-                if (resp.code == 429) return@use Pair(429, emptyList<String>())
+                if (resp.code in setOf(401, 402, 403, 429)) return@use Pair(resp.code, emptyList<String>())
                 if (!resp.isSuccessful) return@use Pair(resp.code, emptyList<String>())
                 Pair(200, parseModelIds(resp.body?.string().orEmpty()))
             }
@@ -286,62 +339,63 @@ object ApiAutoDetector {
         }
 
         val (status, models) = modelsResult
-        if (status == 401 || status == 403) {
+        if (status == 401 || status == 403 || status == 402) {
             return DetectionResult(
                 ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
-                error = "Invalid or expired ${spec.displayName} API key (HTTP $status).",
-                fixHint = "Copy a fresh API key from ${spec.displayName} dashboard."
+                error = LlmClient.formatHttpError(status, spec.id, spec.defaultPlanner, "", apiKey),
+                fixHint = "Check key & account status on ${spec.displayName}."
             )
         }
         if (status == 429) {
             return DetectionResult(
                 ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
-                error = "Valid ${spec.displayName} key, but quota/rate limit reached (429).",
-                fixHint = "Wait a moment or check your billing/quota."
-            )
-        }
-        if (status != 200) {
-            return DetectionResult(
-                ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
-                error = "${spec.displayName} returned HTTP $status."
+                error = "Valid ${spec.displayName} key, but rate-limited (HTTP 429).",
+                fixHint = "Wait a moment or check your quota."
             )
         }
 
-        val (bestModel, visionOk) = pickBestModel(spec.id, models, spec.defaultPlanner)
-        var verifiedModel = bestModel
-        var verifiedVision = visionOk
+        val (bestModel, _) = pickBestModel(spec.id, models, spec.defaultPlanner)
+        val candidates = (listOf(bestModel, spec.defaultPlanner) + models.filterNot {
+            it == bestModel || it.lowercase().contains("embed") || it.lowercase().contains("whisper") || it.lowercase().contains("tts")
+        }.take(2)).distinct()
 
-        // Quick live ping check ("OK") — if top model returns 404/400, automatically try next candidate!
-        if (!quickProbe) {
-            val candidates = (listOf(bestModel) + models.filterNot {
-                it == bestModel || it.lowercase().contains("embed") || it.lowercase().contains("whisper") || it.lowercase().contains("tts")
-            }.take(3)).distinct()
-            var anyVerified = false
-            var lastReason = ""
-            for (cand in candidates) {
-                val ping = runTinyCompletionPing(client, spec, url, apiKey, cand)
-                if (ping.first) {
-                    verifiedModel = cand
-                    verifiedVision = supportsVisionHeuristic(spec.id, cand)
-                    anyVerified = true
-                    break
-                }
-                lastReason = ping.second
-                if (ping.second.contains("401") || ping.second.contains("403")) {
-                    return DetectionResult(
-                        ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
-                        error = "Key rejected during live test (${ping.second})."
-                    )
-                }
+        // Step 2: MANDATORY REAL AUTHENTICATED COMPLETION PING via LlmClient (NEVER return green without 200 OK!)
+        var verifiedModel: String? = null
+        var lastErrorMsg = ""
+        var lastHttpCode: Int? = null
+        for (cand in candidates) {
+            val res = llm.verifyCompletion(spec.id, cand, url, apiKey)
+            if (res.isSuccess) {
+                verifiedModel = cand
+                break
             }
-            if (!anyVerified && lastReason.contains("429")) {
+            val ex = res.exceptionOrNull()
+            lastHttpCode = (ex as? HttpStatusException)?.code
+            lastErrorMsg = ex?.message ?: "Verification ping failed"
+            if (lastHttpCode == 401 || lastHttpCode == 402 || lastHttpCode == 403) {
                 return DetectionResult(
-                    ok = false, providerId = spec.id, displayName = spec.displayName, baseUrl = url,
-                    error = "Valid ${spec.displayName} key, but rate-limited during test ($lastReason)."
+                    ok = false,
+                    providerId = spec.id,
+                    displayName = spec.displayName,
+                    baseUrl = url,
+                    error = SecretRedactor.redact(lastErrorMsg, listOf(apiKey)),
+                    fixHint = if (lastHttpCode == 402) "Add credits on ${spec.displayName} or pick a free model." else "Paste a fresh active key from ${spec.displayName}."
                 )
             }
         }
 
+        if (verifiedModel == null) {
+            return DetectionResult(
+                ok = false,
+                providerId = spec.id,
+                displayName = spec.displayName,
+                baseUrl = url,
+                error = SecretRedactor.redact(lastErrorMsg.ifBlank { "${spec.displayName} did not respond to verification test." }, listOf(apiKey)),
+                fixHint = "Verify your key permissions and internet connection."
+            )
+        }
+
+        val visionOk = supportsVisionHeuristic(spec.id, verifiedModel)
         val ms = (System.nanoTime() - t0) / 1_000_000L
         return DetectionResult(
             ok = true,
@@ -350,10 +404,10 @@ object ApiAutoDetector {
             baseUrl = url,
             modelId = verifiedModel,
             plannerSpec = "${spec.id}:$verifiedModel",
-            supportsVision = verifiedVision,
+            supportsVision = visionOk,
             latencyMs = ms,
             availableModels = models.take(150),
-            message = if (verifiedVision) "Vision + Accessibility ready" else "Accessibility Fast Mode ready"
+            message = if (visionOk) "Vision + Set-of-Mark ready" else "Accessibility Fast Mode ready"
         )
     }
 
@@ -375,59 +429,6 @@ object ApiAutoDetector {
         }
         return b.build()
     }
-
-    private fun runTinyCompletionPing(
-        client: OkHttpClient,
-        spec: ProviderSpec,
-        url: String,
-        apiKey: String,
-        model: String
-    ): Pair<Boolean, String> = runCatching {
-        val req = when (spec.protocol) {
-            ProviderProtocol.GEMINI -> {
-                val clean = model.removePrefix("models/")
-                val body = buildJsonObject {
-                    put("contents", buildJsonArray {
-                        add(buildJsonObject {
-                            put("parts", buildJsonArray { add(buildJsonObject { put("text", "OK") }) })
-                        })
-                    })
-                    put("generationConfig", buildJsonObject { put("maxOutputTokens", 4) })
-                }
-                Request.Builder().url("$url/models/$clean:generateContent")
-                    .header("x-goog-api-key", apiKey)
-                    .post(body.toString().toRequestBody(jsonMedia)).build()
-            }
-            ProviderProtocol.ANTHROPIC -> {
-                val body = buildJsonObject {
-                    put("model", model)
-                    put("max_tokens", 4)
-                    put("messages", buildJsonArray {
-                        add(buildJsonObject { put("role", "user"); put("content", "OK") })
-                    })
-                }
-                Request.Builder().url("$url/messages")
-                    .header("x-api-key", apiKey)
-                    .header("anthropic-version", "2023-06-01")
-                    .post(body.toString().toRequestBody(jsonMedia)).build()
-            }
-            else -> {
-                val body = buildJsonObject {
-                    put("model", model)
-                    put("max_tokens", 4)
-                    put("messages", buildJsonArray {
-                        add(buildJsonObject { put("role", "user"); put("content", "OK") })
-                    })
-                }
-                Request.Builder().url("$url/chat/completions")
-                    .header("Authorization", "Bearer $apiKey")
-                    .post(body.toString().toRequestBody(jsonMedia)).build()
-            }
-        }
-        client.newCall(req).execute().use { resp ->
-            resp.isSuccessful to "HTTP ${resp.code}"
-        }
-    }.getOrElse { false to (it.message ?: "ping failed") }
 
     private fun parseModelIds(raw: String): List<String> {
         val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return emptyList()

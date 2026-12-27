@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -29,15 +31,18 @@ data class ChatMessage(
     val content: String
 )
 
+class HttpStatusException(
+    val code: Int,
+    val vendor: String,
+    override val message: String
+) : IOException(message)
+
 /**
- * Pooled HTTP/2 streaming SSE LLM client ported from `freefall-main`:
- * - Exact Gemini generation support: THINKING_HEADROOM (+2048 tokens) so thinking never starves
- *   commands, Gemini 2/3/3.8/4 thinkingConfig rules, skipping `thought=true` parts, temperature rules,
- *   and automatic HTTP-400 retry without `thinkingConfig`.
- * - Coordinate space detection (`usesNorm1000`) matching `freefall-main` (Gemini, Qwen-VL, etc.).
- * - Automatic HTTP 400/422 recovery across ALL OpenAI-compatible providers: strips optional
- *   thinking/effort params OR drops image_url to Accessibility+OCR text-only seamlessly!
- * - Inspects inline SSE JSON error objects inside HTTP 200 streams cleanly.
+ * Pooled HTTP/2 streaming SSE LLM client (`SkyDive v1.0.4`):
+ * - Uses ONE shared pipeline for BOTH `Connect` verification (`verifyCompletion`) and live tasks!
+ * - Sanitizes API keys via `SecretRedactor.sanitizeApiKey()` before putting them into ANY header.
+ * - Distinct human-readable error classification for 401 vs 402 (credits) vs 403 vs 404 vs 429 vs 400.
+ * - Exact Gemini THINKING_HEADROOM (+2048 tokens) + `thought` skipping + Anthropic/OpenAI retry recovery.
  */
 class LlmClient(
     val httpClient: OkHttpClient = createDefaultClient()
@@ -46,6 +51,36 @@ class LlmClient(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     val requestCount = AtomicInteger(0)
 
+    /**
+     * Runs a real 1-turn authenticated completion using the EXACT runtime code path.
+     * Used by BOTH `ApiAutoDetector` (during Connect) and Home's "Verify AI Brain" check!
+     */
+    suspend fun verifyCompletion(
+        providerId: String,
+        model: String,
+        baseUrl: String,
+        apiKey: String?,
+        promptText: String = "Reply with OK only.",
+        customHeaders: Map<String, String> = emptyMap()
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val out = StringBuilder()
+            streamCompletion(
+                providerId = providerId,
+                model = model,
+                baseUrl = baseUrl,
+                apiKey = apiKey,
+                messages = listOf(ChatMessage("user", promptText)),
+                jpegFrame = null,
+                maxTokens = 32,
+                customHeaders = customHeaders
+            ).collect { out.append(it) }
+            val txt = out.toString().trim()
+            if (txt.isEmpty()) throw IOException("$providerId returned an empty reply for model '$model'.")
+            txt
+        }
+    }
+
     fun streamCompletion(
         providerId: String,
         model: String,
@@ -53,10 +88,11 @@ class LlmClient(
         apiKey: String?,
         messages: List<ChatMessage>,
         jpegFrame: ByteArray? = null,
-        maxTokens: Int = 550,
+        maxTokens: Int = 600,
         customHeaders: Map<String, String> = emptyMap()
     ): Flow<String> = flow {
-        val spec = ProviderRegistry.byId(providerId) ?: ProviderRegistry.byId("openai-compatible")!!
+        val normalizedId = providerId.trim().lowercase()
+        val spec = ProviderRegistry.byId(normalizedId) ?: ProviderRegistry.byId("openai-compatible")!!
         if (spec.id == "freellmapi" && FreeLlmApiAdapter.isForbiddenModel(model)) {
             throw IOException("Model \"fusion\" is disabled for FreeLLMAPI. Use auto:smart or auto:fast.")
         }
@@ -70,6 +106,11 @@ class LlmClient(
         val cleanBase = baseUrl.trim().ifBlank { spec.defaultBaseUrl }.trimEnd('/')
         if (cleanBase.isEmpty()) throw IOException("No API endpoint configured. Paste your API key and tap Connect.")
 
+        val cleanKey = apiKey?.let { SecretRedactor.sanitizeApiKey(it) }?.takeIf { it.isNotEmpty() }
+        if (!spec.keyOptional && cleanKey == null) {
+            throw HttpStatusException(401, spec.id, "Missing ${spec.displayName} API key. Please paste and connect your key.")
+        }
+
         requestCount.incrementAndGet()
         val initialUseImage = jpegFrame != null && ApiAutoDetector.supportsVisionHeuristic(spec.id, model)
 
@@ -77,7 +118,6 @@ class LlmClient(
         var includeThinkingOpts = true
         var lastError: IOException? = null
 
-        // Up to 3 clean recovery attempts (full -> drop thinking options -> drop image payload)
         for (attempt in 0 until 3) {
             var emittedAny = false
             try {
@@ -85,7 +125,7 @@ class LlmClient(
                     spec = spec,
                     baseUrl = cleanBase,
                     model = model,
-                    apiKey = apiKey,
+                    apiKey = cleanKey,
                     messages = messages,
                     jpegFrame = if (useImage) jpegFrame else null,
                     maxTokens = maxTokens,
@@ -99,12 +139,14 @@ class LlmClient(
             } catch (e: IOException) {
                 lastError = e
                 if (emittedAny) throw e
+                val httpCode = (e as? HttpStatusException)?.code
                 val msg = e.message.orEmpty().lowercase()
-                val isClientSchemaErr = msg.contains("http 400") || msg.contains("http 422") ||
-                    msg.contains("invalid argument") || msg.contains("unknown") || msg.contains("extra inputs")
+                val isClientSchemaErr = httpCode == 400 || httpCode == 422 ||
+                    msg.contains("http 400") || msg.contains("http 422") ||
+                    msg.contains("invalid argument") || msg.contains("extra inputs")
                 if (!isClientSchemaErr) throw e
 
-                if (includeThinkingOpts && (attempt == 0)) {
+                if (includeThinkingOpts && attempt == 0) {
                     includeThinkingOpts = false
                     if (msg.contains("image") || msg.contains("vision") || msg.contains("multimodal")) {
                         useImage = false
@@ -189,19 +231,21 @@ class LlmClient(
         val reqBuilder = Request.Builder()
             .url("$baseUrl/chat/completions")
             .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMedia))
-        if (!apiKey.isNullOrBlank()) reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+        if (!apiKey.isNullOrBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
         if (vendor == "openrouter") {
             reqBuilder.header("HTTP-Referer", "https://github.com/ikykalok/SkyDive-App")
             reqBuilder.header("X-Title", "SkyDive")
         }
         customHeaders.forEach { (k, v) -> if (k.isNotBlank()) reqBuilder.header(k.trim(), v) }
 
-        executeSse(reqBuilder.build(), apiKey, vendor) { data ->
+        executeSse(reqBuilder.build(), apiKey, vendor, modelName) { data ->
             val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@executeSse null
             (obj["error"] as? JsonObject)?.let { errObj ->
+                val code = errObj["code"]?.jsonPrimitive?.content?.toIntOrNull() ?: 500
                 val errMsg = errObj["message"]?.jsonPrimitive?.content ?: errObj.toString()
-                throw IOException("$vendor error: ${SecretRedactor.redact(errMsg, listOfNotNull(apiKey))}")
+                throw HttpStatusException(code, vendor, formatHttpError(code, vendor, modelName, errMsg, apiKey))
             }
             val choices = obj["choices"] as? JsonArray ?: return@executeSse null
             val first = choices.firstOrNull() as? JsonObject ?: return@executeSse null
@@ -257,12 +301,13 @@ class LlmClient(
         val reqBuilder = Request.Builder()
             .url("$baseUrl/messages")
             .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
             .header("anthropic-version", "2023-06-01")
             .post(payload.toString().toRequestBody(jsonMedia))
-        if (!apiKey.isNullOrBlank()) reqBuilder.header("x-api-key", apiKey.trim())
+        if (!apiKey.isNullOrBlank()) reqBuilder.header("x-api-key", apiKey)
         customHeaders.forEach { (k, v) -> if (k.isNotBlank()) reqBuilder.header(k.trim(), v) }
 
-        executeSse(reqBuilder.build(), apiKey, "anthropic") { data ->
+        executeSse(reqBuilder.build(), apiKey, "anthropic", cleanModel) { data ->
             val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@executeSse null
             if (obj["type"]?.jsonPrimitive?.content == "error") {
                 val msg = (obj["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.content ?: "Anthropic error"
@@ -294,7 +339,6 @@ class LlmClient(
         val (major, minor) = geminiModelVersion(cleanModel)
         val isFlash = "flash" in cleanModel.lowercase()
         val supportsTemp = major < 3 || (major == 3 && minor < 5) || (!isFlash && major == 3)
-        // freefall-main THINKING_HEADROOM (+2048 tokens) so thinking never starves command lines!
         val outputBudget = maxOf(maxTokens, (maxTokens + 2048).coerceAtMost(32768))
 
         val payload = buildJsonObject {
@@ -339,21 +383,22 @@ class LlmClient(
         val reqBuilder = Request.Builder()
             .url("$baseUrl/models/$cleanModel:streamGenerateContent?alt=sse")
             .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMedia))
-        if (!apiKey.isNullOrBlank()) reqBuilder.header("x-goog-api-key", apiKey.trim())
+        if (!apiKey.isNullOrBlank()) reqBuilder.header("x-goog-api-key", apiKey)
         customHeaders.forEach { (k, v) -> if (k.isNotBlank()) reqBuilder.header(k.trim(), v) }
 
-        executeSse(reqBuilder.build(), apiKey, "gemini") { data ->
+        executeSse(reqBuilder.build(), apiKey, "gemini", cleanModel) { data ->
             val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@executeSse null
             (obj["error"] as? JsonObject)?.let { errObj ->
+                val code = errObj["code"]?.jsonPrimitive?.content?.toIntOrNull() ?: 400
                 val status = errObj["status"]?.jsonPrimitive?.content ?: "ERROR"
                 val msg = errObj["message"]?.jsonPrimitive?.content ?: errObj.toString()
-                throw IOException("Gemini $status: ${SecretRedactor.redact(msg, listOfNotNull(apiKey))}")
+                throw HttpStatusException(code, "gemini", "Gemini $status (HTTP $code): ${SecretRedactor.redact(msg, listOfNotNull(apiKey))}")
             }
             val candidates = obj["candidates"] as? JsonArray ?: return@executeSse null
             val parts = ((candidates.firstOrNull() as? JsonObject)?.get("content") as? JsonObject)
                 ?.get("parts") as? JsonArray ?: return@executeSse null
-            // Skip Gemini thought parts cleanly (freefall-main gemini.py)
             parts.mapNotNull { partEl ->
                 val pObj = partEl as? JsonObject ?: return@mapNotNull null
                 val isThought = pObj["thought"]?.jsonPrimitive?.booleanOrNull == true
@@ -377,19 +422,13 @@ class LlmClient(
         request: Request,
         apiKey: String?,
         vendor: String,
+        modelName: String,
         extractDelta: (String) -> String?
     ): Flow<String> = flow {
-        val secrets = listOfNotNull(apiKey)
         httpClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val errBody = resp.body?.string().orEmpty().take(360)
-                val safeErr = SecretRedactor.redact(errBody, secrets)
-                val friendly = when {
-                    resp.code == 401 || resp.code == 403 -> "Invalid $vendor API key (HTTP ${resp.code})."
-                    resp.code == 429 -> "$vendor rate limit reached (HTTP 429). Wait a moment or try another model."
-                    else -> "HTTP ${resp.code} from $vendor: $safeErr"
-                }
-                throw IOException(friendly)
+                throw HttpStatusException(resp.code, vendor, formatHttpError(resp.code, vendor, modelName, errBody, apiKey))
             }
 
             val source = resp.body?.source() ?: throw IOException("Empty stream from $vendor.")
@@ -419,7 +458,31 @@ class LlmClient(
     companion object {
         private val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
 
-        /** Matches `freefall-main/src/freefall/commands.py` model_space / gemini coordinate_space. */
+        fun formatHttpError(
+            code: Int,
+            vendor: String,
+            modelName: String,
+            rawBody: String,
+            apiKey: String?
+        ): String {
+            val secrets = listOfNotNull(apiKey)
+            val serverMsg = runCatching {
+                val root = Json { ignoreUnknownKeys = true; isLenient = true }.parseToJsonElement(rawBody) as? JsonObject
+                ((root?.get("error") as? JsonObject)?.get("message") ?: root?.get("message"))?.jsonPrimitive?.content
+            }.getOrNull()?.take(180) ?: rawBody.take(160)
+            val safeMsg = SecretRedactor.redact(serverMsg, secrets).trim()
+            val masked = if (!apiKey.isNullOrBlank()) " (${SecretRedactor.maskKeyPreview(apiKey)})" else ""
+
+            return when (code) {
+                401 -> "Invalid $vendor API key$masked (HTTP 401)${if (safeMsg.isNotBlank()) ": $safeMsg" else "."}"
+                402 -> "Insufficient credits / billing required on $vendor (HTTP 402)${if (safeMsg.isNotBlank()) ": $safeMsg" else "."}"
+                403 -> "Access denied or blocked on $vendor (HTTP 403)${if (safeMsg.isNotBlank()) ": $safeMsg" else "."}"
+                404 -> "Model '$modelName' not found on $vendor (HTTP 404)."
+                429 -> "$vendor rate limit / quota reached (HTTP 429). Wait a moment or switch model."
+                else -> "HTTP $code from $vendor: $safeMsg"
+            }
+        }
+
         fun usesNorm1000(providerId: String, modelId: String): Boolean {
             val p = providerId.lowercase()
             val m = modelId.lowercase()

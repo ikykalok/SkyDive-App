@@ -79,6 +79,13 @@ enum class CapsuleSize(val label: String) {
 }
 
 @Serializable
+enum class VoiceEngineMode(val label: String, val description: String) {
+    AUTO("Auto (Smart Stitcher + VAD)", "Streams speech with 1.6s pause stitching; upgrades to Audio VAD if needed."),
+    STREAMING_STITCHER("Streaming + Stitcher", "Android SpeechRecognizer with multi-segment utterance buffering."),
+    VAD_AUDIO("High-Accuracy Audio VAD", "16kHz Mic VAD recording transcribed via Gemini/Whisper — zero OEM cutoffs.")
+}
+
+@Serializable
 enum class ControlPacing(val label: String, val delayMs: Long) {
     FAST("Fast (350ms)", 350L),
     BALANCED("Balanced (600ms)", 600L),
@@ -156,6 +163,7 @@ data class SkyDiveSettings(
     val showPointerArrow: Boolean = true,
     val showSkywingCompanion: Boolean = true,
     val showGridShortcut: Boolean = true,
+    val setOfMarkEnabled: Boolean = true,
     val hudCapsuleSize: CapsuleSize = CapsuleSize.COMPACT,
     val pacing: ControlPacing = ControlPacing.BALANCED,
     val arrowGlideMs: Long = 320L,
@@ -170,6 +178,8 @@ data class SkyDiveSettings(
     // Voice, Hands-Free Continuous Listening & Live Mode
     val handsFreeContinuous: Boolean = true,
     val liveModeEnabled: Boolean = false,
+    val voiceEngineMode: VoiceEngineMode = VoiceEngineMode.AUTO,
+    val utteranceStitchWindowMs: Long = 1600L,
     val sttMode: SttMode = SttMode.AUTO,
     val sttEngine: SttEngine = SttEngine.ON_DEVICE,
     val sttLanguage: String = "auto",

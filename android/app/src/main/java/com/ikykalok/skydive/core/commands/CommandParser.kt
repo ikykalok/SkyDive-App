@@ -24,6 +24,7 @@ sealed class AgentCommand(val raw: String, val isMutating: Boolean, val isGuideA
 
     // Keyboard / IME & System actions
     data class PressKey(val key: String, val rawLine: String) : AgentCommand(rawLine, true, false)
+    data class TypeAndSearch(val id: Int?, val text: String, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class OpenTarget(val target: String, val rawLine: String) : AgentCommand(rawLine, true, false)
     data class SystemAction(val action: String, val rawLine: String) : AgentCommand(rawLine, true, false)
 
@@ -197,6 +198,12 @@ object CommandParser {
                 AgentCommand.Highlight(x, y, w, h, quoted.orEmpty(), line)
             }
 
+            // Combined search helper: `type_and_search #N "query"` or `type_and_search "query"`
+            lower.startsWith("type_and_search ") || lower.startsWith("search ") -> {
+                val q = quoted ?: line.substringAfter(' ', "").replace(elementIdRegex, "").trim()
+                if (q.isEmpty()) null else AgentCommand.TypeAndSearch(elId, q, line)
+            }
+
             // Element (#N) actions
             (lower.startsWith("press ") || lower.startsWith("click ") || lower.startsWith("tap ")) && elId != null -> AgentCommand.PressElement(elId, line)
             (lower.startsWith("longpress ") || lower.startsWith("long_press ")) && elId != null -> AgentCommand.LongPressElement(elId, line)
@@ -263,6 +270,10 @@ object CommandParser {
                 text.isNotBlank() -> AgentCommand.TypeText(text, "type \"$text\"")
                 else -> null
             }
+            "search", "type_and_search" -> if (text.isNotBlank()) {
+                val id = if (target.startsWith("#")) target.drop(1).toIntOrNull() else null
+                AgentCommand.TypeAndSearch(id, text, "type_and_search \"$text\"")
+            } else null
             "done", "finish" -> AgentCommand.Done(text.ifBlank { target }, "done \"$text\"")
             "say" -> AgentCommand.Say(text, "say \"$text\"")
             else -> null

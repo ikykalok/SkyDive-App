@@ -1,16 +1,13 @@
 # SkyDive (`com.ikykalok.SkyDive`)
 
-**SkyDive** is a standalone, hands-free voice-and-screen AI assistant for **Android** (API 26+ / Android 8.0–15) powered by the **`freefall-main`** multi-step autonomous planner brain, a sleek warm stationery Light Theme (`DESIGN.md`), 1-Box Universal API Connect, a full-screen gliding navigation arrow cursor, and an unbreakable safety floor.
+**SkyDive** is a standalone, hands-free voice-and-screen AI assistant for **Android** (API 26+ / Android 8.0–15) featuring Set-of-Mark (`[N]`) Visual Grounding, the **`freefall-main`** multi-step autonomous planner, true live-verified 1-Box Universal API Connect, a warm stationery Light Theme (`DESIGN.md`), full-screen gliding cursor arrow, and Smart Utterance Stitcher + Adaptive VAD voice listening.
 
 ## Latest Release
-Download **`SkyDive-v1.0.3.apk`** directly from [GitHub Releases](https://github.com/ikykalok/SkyDive-App/releases/latest).
+Download **`SkyDive-v1.0.4.apk`** directly from [GitHub Releases](https://github.com/ikykalok/SkyDive-App/releases/latest).
 
-Every release is signed with our **permanent release keystore** (SHA-256 `eec48dc429c0e356ca28e11d4f13d3b0e0a85589691da768cc5239b3f614fe15`) and uses a strictly increasing `versionCode`, so updates install cleanly over `v1.0.0` / `v1.0.1` / `v1.0.2` with **zero uninstalling** (including via the built-in In-App Auto-Updater).
+Every release is signed with our **permanent release keystore** (SHA-256 `eec48dc429c0e356ca28e11d4f13d3b0e0a85589691da768cc5239b3f614fe15`) and uses a strictly increasing `versionCode`, so updates install cleanly over `v1.0.0` / `v1.0.1` / `v1.0.2` / `v1.0.3` with **zero uninstalling**.
 
-## What's New in v1.0.3
-- **Full `freefall-main` Multi-Step Autonomous Brain:** Understands long, complex English, Hindi, and Hinglish tasks (*"YouTube kholo aur Total Gaming search karo"*, *"Chrome open karo, naya tab kholo aur weather search karo"*), decomposes work with internal `task add/activate/done` checklists, waits for apps to come forward, automatically submits searches via IME Enter/Search, and verifies steps end-to-end.
-- **Real Full-Screen Gliding Navigation Arrow:** Smooth curved Bézier cursor (`MATCH_PARENT × MATCH_PARENT` transparent click-through overlay) that glides naturally across the whole screen on every tap, type, swipe, and scroll with zero clipping or lag.
-- **Hands-Free Continuous Listening + Universal Live Mode:** Tap **Start SkyDive** once and speak naturally — waits patiently for long sentences (`2.5s` pause window), runs every step, and automatically resumes listening afterward without repeated Mic taps!
-- **Decluttered Minimal Top Floating Pill:** Moved all 4 Mode cards (`Drive`, `Auto`, `Guide`, `Dry-run`) and `Live Mode` toggle cleanly inside the Main App (`HomeScreen`), leaving only a crisp floating pill with waveform/dot, live status, Mic mute, and Red Stop (`■`).
-- **Home Screen Arrows Fixed & Wired:** Working Submit Arrow (`→`), Interactive Pointer Glide preview (`NearMe`), Quick Multi-Step example runners, and Recent Task replay arrows.
-- **Universal Provider Resilience:** Native Gemini thinking headroom (+2048 tokens) + `0..1000` normalized coordinate scaling, Anthropic/OpenAI/NVIDIA/DeepSeek/Groq/OpenRouter/xAI schema recovery, and dedicated **Custom AI Provider** manager (`FreeLLMAPI` with strict `fusion` exclusion, Ollama, LM Studio, custom URLs).
+## What's Fixed & Upgraded in v1.0.4
+- **Permanent Fix for `Invalid openrouter API key (HTTP 401)`:** Eliminated fake `/models` passes on OpenRouter by verifying keys via `GET /auth/key` PLUS a mandatory real completion test through `LlmClient.verifyCompletion()`, added `sanitizeApiKey()` (strips spaces, newlines, zero-width chars, quotes, and `"Bearer "`), synchronous `.commit()` key persistence, accurate `401` / `402` / `403` / `404` / `429` reporting, and a 1-tap **Verify AI Brain** test card on Home.
+- **OpenAI-Skydive-Grade Set-of-Mark (SoM) Vision + Multi-Step Engine:** Draws clean numbered `[N]` boxes directly on vision copies sent to the AI (`SetOfMarkRenderer`), adds `type_and_search #N "query"`, blocks premature Turn-1 `done` after `open "App"`, supports Hindi app aliases (`यूट्यूब`, `क्रोम`, etc.), and handles compound Hindi/Hinglish/English tasks seamlessly.
+- **Upgraded Speech-to-Text (`UtteranceStitcher` + Adaptive `AudioRecord` VAD):** Buffers paused voice chunks across a 1.6s grace window so long prompts never split mid-sentence, plus adaptive noise-floor 16kHz VAD recording transcribed via Gemini / Whisper / Groq.

@@ -88,6 +88,7 @@ fun HomeScreen(
     val settings by app.agentController.settings.collectAsState()
     val voiceState by app.agentController.voiceController.state.collectAsState()
     val updateState by app.appUpdater.state.collectAsState()
+    val brainVerify by app.agentController.brainVerify.collectAsState()
 
     var apiKeyInput by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
@@ -148,8 +149,33 @@ fun HomeScreen(
             else -> {}
         }
 
-        // 1-Box Universal API Connect Card (shown when disconnected)
-        if (!settings.apiConnected) {
+        // Connected API Quick-Verify & Change-Key Card OR 1-Box Connect Card
+        if (settings.apiConnected) {
+            StationeryCard(borderColor = SkyDiveColors.Hairline) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("✓ Connected: ${settings.providerDisplayName}", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = SkyDiveColors.AccentTeal)
+                        Text("${settings.modelId} • ${if (settings.modelSupportsVision) "Vision + SoM" else "Accessibility Fast"} • ${settings.lastLatencyMs}ms", style = MaterialTheme.typography.bodySmall)
+                    }
+                    CapsuleGhostButton("Change Key", onClick = { app.agentController.disconnectApi() })
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CapsuleGhostButton(
+                        text = if (brainVerify.checking) "Testing Brain…" else "Verify AI Brain",
+                        enabled = !brainVerify.checking,
+                        onClick = { app.agentController.verifyAiBrain() }
+                    )
+                }
+                if (brainVerify.message.isNotBlank()) {
+                    Text(
+                        text = brainVerify.message,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (brainVerify.ok == true) SkyDiveColors.AccentTeal else if (brainVerify.ok == false) SkyDiveColors.ErrorCrimson else SkyDiveColors.SoftInk
+                    )
+                }
+            }
+        } else {
             StationeryCard(borderColor = SkyDiveColors.AccentTeal) {
                 Text("Connect Any AI API", style = MaterialTheme.typography.titleMedium)
                 Text(

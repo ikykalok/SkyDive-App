@@ -354,9 +354,10 @@ class TopHudOverlayService : Service() {
             app.agentController.voiceController.state.collect { vs ->
                 waveformView.setAudio(vs.listening, vs.rmsLevel)
                 if (vs.listening) {
-                    titleText.text = if (vs.partialTranscript.isNotBlank()) vs.partialTranscript else "Listening… speak naturally"
+                    val base = if (vs.partialTranscript.isNotBlank()) vs.partialTranscript else "Listening… speak naturally"
+                    titleText.text = if (vs.bufferingPause) "$base (pause = run)" else base
                 } else if (vs.transcribing) {
-                    titleText.text = "Understanding speech…"
+                    titleText.text = vs.statusNote.ifBlank { "Understanding speech…" }
                 }
             }
         }

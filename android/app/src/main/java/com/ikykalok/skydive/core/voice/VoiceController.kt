@@ -16,10 +16,13 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.ikykalok.skydive.core.config.SttEngine
 import com.ikykalok.skydive.core.config.SttMode
+import com.ikykalok.skydive.core.config.VoiceEngineMode
+import com.ikykalok.skydive.core.providers.SecretRedactor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,10 +47,12 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
+import kotlin.math.max
 import kotlin.math.sqrt
 
 data class VoiceState(
     val listening: Boolean = false,
+    val bufferingPause: Boolean = false,
     val transcribing: Boolean = false,
     val partialTranscript: String = "",
     val rmsLevel: Float = 0f,
@@ -65,13 +70,13 @@ data class OfflineSpeechPack(
 )
 
 /**
- * Hands-Free Continuous + Multilingual Voice Controller (`SkyDive v1.0.3`):
- * - All SpeechRecognizer calls execute strictly on Looper.getMainLooper().
- * - Extra-patient full-sentence endpointing (2500ms complete silence / 3500ms minimum)
- *   so users can speak long multi-step Hindi, Hinglish, or English prompts without cutting off!
- * - Smooth silent auto-restart callback on timeout/no-match (`onSilenceTimeoutRestart`) when
- *   Hands-Free Continuous Listening is active — zero annoying error popups!
- * - Automatic 16kHz PCM/WAV AudioRecord Cloud STT fallback + interruptible TTS completion callback.
+ * Bulletproof Multi-Engine Voice Controller (`SkyDive v1.0.4`):
+ * 1. Smart Utterance Stitcher (1.6s pause grace window) so OEM SpeechRecognizers NEVER
+ *    chop long Hindi / Hinglish / English prompts in half during natural pauses!
+ * 2. Studio-Grade 16kHz PCM Mono AudioRecord + 300ms Noise-Floor Adaptive VAD (2.2s true
+ *    silence window) + Cloud Whisper/Gemini Audio transcription — zero premature cutoffs!
+ * 3. Bilingual `en-IN` / `hi-IN` configuration, gentle silent restart on timeouts, and
+ *    1-tap "Run Buffered Now" flush support!
  */
 class VoiceController(
     private val context: Context,
@@ -79,6 +84,7 @@ class VoiceController(
 ) : TextToSpeech.OnInitListener {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -87,9 +93,18 @@ class VoiceController(
     private var ttsReady = false
     private var audioRecord: AudioRecord? = null
     private var recordJob: Job? = null
+    private var stitchFlushJob: Job? = null
+    private var stitcher = UtteranceStitcher(1600L)
+
     @Volatile
     private var recordingCloud = false
     private var cloudConfig: CloudSttConfig? = null
+    private var activeLanguageCode: String = "auto"
+    private var activeWideEndpointing: Boolean = true
+    private var activeVoiceEngineMode: VoiceEngineMode = VoiceEngineMode.AUTO
+    private var activeSttMode: SttMode = SttMode.AUTO
+    private var consecutiveLocalFailures = 0
+
     @Volatile
     var continuousAutoRestart: Boolean = true
 
@@ -122,13 +137,9 @@ class VoiceController(
                 tts = TextToSpeech(context.applicationContext, this).apply {
                     setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {}
-                        override fun onDone(utteranceId: String?) {
-                            runOnMain { onTtsDone?.invoke() }
-                        }
+                        override fun onDone(utteranceId: String?) { runOnMain { onTtsDone?.invoke() } }
                         @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            runOnMain { onTtsDone?.invoke() }
-                        }
+                        override fun onError(utteranceId: String?) { runOnMain { onTtsDone?.invoke() } }
                     })
                 }
             }
@@ -147,72 +158,101 @@ class VoiceController(
     fun startListening(
         languageCode: String = "auto",
         sttMode: SttMode = SttMode.AUTO,
+        voiceEngineMode: VoiceEngineMode = VoiceEngineMode.AUTO,
+        stitchWindowMs: Long = 1600L,
         wideEndpointing: Boolean = true,
         cloud: CloudSttConfig? = null,
         continuous: Boolean = true
     ) {
         continuousAutoRestart = continuous
-        stopSpeaking()
+        activeLanguageCode = languageCode
+        activeWideEndpointing = wideEndpointing
+        activeVoiceEngineMode = voiceEngineMode
+        activeSttMode = sttMode
         cloudConfig = cloud
 
-        val useCloudDirect = sttMode == SttMode.CLOUD && cloud != null && !cloud.apiKey.isNullOrBlank()
-        if (useCloudDirect) {
-            startCloudRecording(cloud!!)
+        if (stitchWindowMs != 1600L || !stitcher.hasPending()) {
+            stitchFlushJob?.cancel()
+            stitcher = UtteranceStitcher(stitchWindowMs.coerceIn(600L, 3500L))
+        }
+        stopSpeaking()
+
+        val hasCloudKey = cloud != null && !cloud.apiKey.isNullOrBlank()
+        val preferVadAudio = (voiceEngineMode == VoiceEngineMode.VAD_AUDIO || sttMode == SttMode.CLOUD) && hasCloudKey
+        if (preferVadAudio) {
+            startCloudVadRecording(cloud!!)
             return
         }
 
         runOnMain {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                if (sttMode == SttMode.AUTO && cloud != null && !cloud.apiKey.isNullOrBlank()) {
-                    startCloudRecording(cloud)
+            if (!SpeechRecognizer.isRecognitionAvailable(context) || (consecutiveLocalFailures >= 2 && hasCloudKey)) {
+                if (hasCloudKey) {
+                    startCloudVadRecording(cloud!!)
                 } else {
-                    val msg = "On-device speech recognition is unavailable. Connect an API key for Cloud STT."
+                    val msg = "On-device speech recognition is unavailable. Connect Gemini, OpenAI, or Groq for high-accuracy voice."
                     _state.value = VoiceState(listening = false, error = msg)
                     onError?.invoke(msg)
                 }
                 return@runOnMain
             }
 
-            recreateRecognizerIfNeeded(forceRecreate = false)
+            startAndroidRecognizerSession(forceRecreate = false)
+        }
+    }
 
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                // Patient full-sentence pauses so long Hindi/Hinglish/English commands complete cleanly!
-                if (wideEndpointing) {
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3500L)
-                } else {
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
-                }
-                val tag = when (languageCode) {
-                    "auto", "hi-Latn" -> "en-IN" // Handles mixed Hinglish + English smoothly!
-                    else -> languageCode
-                }
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, tag)
+    private fun startAndroidRecognizerSession(forceRecreate: Boolean) {
+        recreateRecognizerIfNeeded(forceRecreate)
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            if (activeWideEndpointing) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 4000L)
+            } else {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
             }
+            val tag = when (activeLanguageCode) {
+                "auto", "hi-Latn" -> "en-IN"
+                "hi" -> "hi-IN"
+                else -> activeLanguageCode
+            }
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, tag)
+        }
 
-            _state.value = VoiceState(
-                listening = true,
-                partialTranscript = "",
-                rmsLevel = 0.06f,
-                activeBackend = "on-device",
-                statusNote = if (continuous) "Hands-free listening…" else "Speak now…"
-            )
-            runCatching { speechRecognizer?.startListening(intent) }
-                .onFailure {
-                    recreateRecognizerIfNeeded(forceRecreate = true)
-                    runCatching { speechRecognizer?.startListening(intent) }
-                        .onFailure { err ->
-                            val msg = err.message ?: "Could not start microphone."
-                            _state.value = VoiceState(listening = false, error = msg)
-                            onError?.invoke(msg)
-                        }
-                }
+        val combinedSoFar = stitcher.currentCombined()
+        _state.value = VoiceState(
+            listening = true,
+            bufferingPause = stitcher.hasPending(),
+            partialTranscript = combinedSoFar,
+            rmsLevel = 0.06f,
+            activeBackend = "on-device",
+            statusNote = if (stitcher.hasPending()) "Keep speaking or pause to run…" else "Listening… speak naturally"
+        )
+
+        runCatching { speechRecognizer?.startListening(intent) }
+            .onFailure {
+                recreateRecognizerIfNeeded(forceRecreate = true)
+                runCatching { speechRecognizer?.startListening(intent) }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Could not start microphone."
+                        _state.value = VoiceState(listening = false, error = msg)
+                        onError?.invoke(msg)
+                    }
+            }
+    }
+
+    /** Immediately flushes any buffered paused speech segments and runs them as one prompt! */
+    fun flushBufferedNow() {
+        stitchFlushJob?.cancel()
+        val full = stitcher.flush()
+        if (full.isNotEmpty()) {
+            runOnMain { runCatching { speechRecognizer?.cancel() } }
+            _state.value = VoiceState(listening = false, bufferingPause = false, partialTranscript = full)
+            onFinalTranscript?.invoke(full)
         }
     }
 
@@ -230,8 +270,14 @@ class VoiceController(
         }
     }
 
+    /**
+     * Adaptive Noise-Floor 16kHz PCM Mono VAD Recording (`SkyDive v1.0.4`):
+     * Calibrates ambient room noise in the first 300ms, captures clear voice without
+     * premature OEM cutoffs, waits 2.2s of true silence before finalizing, and transcribes
+     * accurately via Gemini Audio / Groq Whisper / OpenAI Transcribe!
+     */
     @SuppressLint("MissingPermission")
-    private fun startCloudRecording(config: CloudSttConfig) {
+    private fun startCloudVadRecording(config: CloudSttConfig) {
         stopCloudRecording(transcribe = false)
         val sampleRate = 16000
         val minBuf = AudioRecord.getMinBufferSize(
@@ -241,6 +287,14 @@ class VoiceController(
         ).coerceAtLeast(4096)
 
         val recorder = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        }.getOrNull() ?: runCatching {
             AudioRecord(
                 MediaRecorder.AudioSource.MIC,
                 sampleRate,
@@ -261,8 +315,8 @@ class VoiceController(
         recordingCloud = true
         _state.value = VoiceState(
             listening = true,
-            activeBackend = "cloud:${config.engine.id.substringBefore(':')}",
-            statusNote = "Listening (Cloud STT)…"
+            activeBackend = "vad:${config.engine.id.substringBefore(':')}",
+            statusNote = "Listening (High-Accuracy VAD)…"
         )
 
         recordJob = ioScope.launch {
@@ -270,13 +324,17 @@ class VoiceController(
             val buf = ShortArray(1024)
             runCatching { recorder.startRecording() }.onFailure {
                 recordingCloud = false
-                _state.value = VoiceState(listening = false, error = "Could not start audio recorder.")
+                _state.value = VoiceState(listening = false, error = "Could not start microphone recorder.")
                 return@launch
             }
+
+            var noiseFloor = 0.04f
+            var calibrationSamples = 0
             var silenceMs = 0L
             var heardSpeech = false
             val startMs = System.currentTimeMillis()
-            while (recordingCloud && System.currentTimeMillis() - startMs < 25_000L) {
+
+            while (recordingCloud && System.currentTimeMillis() - startMs < 28_000L) {
                 val read = recorder.read(buf, 0, buf.size)
                 if (read > 0) {
                     var sum = 0.0
@@ -287,31 +345,42 @@ class VoiceController(
                         byteBuf.putShort(s)
                     }
                     pcmOut.write(byteBuf.array())
-                    val rms = (sqrt(sum / read) / 8000.0).toFloat().coerceIn(0f, 1f)
+                    val rms = (sqrt(sum / read) / 7000.0).toFloat().coerceIn(0f, 1f)
                     _state.value = _state.value.copy(rmsLevel = rms)
-                    if (rms > 0.09f) {
+
+                    // First ~300ms learns room ambient noise automatically!
+                    if (calibrationSamples < 5) {
+                        calibrationSamples++
+                        noiseFloor = max(0.03f, (noiseFloor + rms) / 2f)
+                        continue
+                    }
+
+                    val speechThreshold = max(0.075f, noiseFloor * 2.1f)
+                    if (rms > speechThreshold) {
                         heardSpeech = true
                         silenceMs = 0L
                     } else if (heardSpeech) {
                         silenceMs += (read * 1000L) / sampleRate
-                        if (silenceMs >= 2100L) break
+                        if (silenceMs >= 2200L) break // 2.2s patient pause window!
                     }
                 }
             }
+
             runCatching { recorder.stop(); recorder.release() }
             audioRecord = null
             val wasRecording = recordingCloud
             recordingCloud = false
             val pcmBytes = pcmOut.toByteArray()
-            if (wasRecording && heardSpeech && pcmBytes.size > 3200) {
-                _state.value = VoiceState(listening = false, transcribing = true, statusNote = "Transcribing…")
+
+            if (wasRecording && heardSpeech && pcmBytes.size > 4000) {
+                _state.value = VoiceState(listening = false, transcribing = true, statusNote = "Transcribing Hindi / Hinglish / English…")
                 val wav = wrapPcmAsWav(pcmBytes, sampleRate)
                 val transcript = runCatching {
                     transcribeCloudWav(config.engine, wav, config.baseUrl, config.apiKey, config.languageCode)
                 }.getOrElse { err ->
-                    val msg = err.message ?: "Cloud STT failed."
-                    _state.value = VoiceState(listening = false, error = msg)
-                    onError?.invoke(msg)
+                    val safeMsg = SecretRedactor.redact(err.message ?: "Cloud STT failed.", listOfNotNull(config.apiKey))
+                    _state.value = VoiceState(listening = false, error = safeMsg)
+                    onError?.invoke(safeMsg)
                     return@launch
                 }
                 _state.value = VoiceState(listening = false, partialTranscript = transcript)
@@ -336,6 +405,7 @@ class VoiceController(
     }
 
     fun stopListening() {
+        stitchFlushJob?.cancel()
         if (recordingCloud) {
             stopCloudRecording(transcribe = true)
             return
@@ -348,6 +418,8 @@ class VoiceController(
 
     fun cancelListening() {
         continuousAutoRestart = false
+        stitchFlushJob?.cancel()
+        stitcher.clear()
         stopCloudRecording(transcribe = false)
         runOnMain {
             runCatching { speechRecognizer?.cancel() }
@@ -392,14 +464,15 @@ class VoiceController(
         apiKey: String?,
         languageCode: String
     ): String {
+        val cleanKey = apiKey?.let { SecretRedactor.sanitizeApiKey(it) }.orEmpty()
         if (engine == SttEngine.GEMINI) {
             val b64 = Base64.getEncoder().encodeToString(wavBytes)
-            val langHint = if (languageCode != "auto" && languageCode.isNotBlank()) " (language: $languageCode)" else ""
+            val langHint = if (languageCode != "auto" && languageCode.isNotBlank()) " ($languageCode)" else " (may be Hindi, Hinglish, or English)"
             val payload = buildJsonObject {
                 put("contents", buildJsonArray {
                     add(buildJsonObject {
                         put("parts", buildJsonArray {
-                            add(buildJsonObject { put("text", "Transcribe this speech exactly$langHint. Output only the spoken words.") })
+                            add(buildJsonObject { put("text", "Transcribe this speech accurately$langHint. Preserve English app names and search terms clearly. Output ONLY the spoken words.") })
                             add(buildJsonObject {
                                 put("inlineData", buildJsonObject {
                                     put("mimeType", "audio/wav")
@@ -412,7 +485,7 @@ class VoiceController(
             }
             val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
             val req = Request.Builder().url(url)
-                .header("x-goog-api-key", apiKey.orEmpty().trim())
+                .header("x-goog-api-key", cleanKey)
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -438,7 +511,7 @@ class VoiceController(
             bodyBuilder.addFormDataPart("language", languageCode.substringBefore('-'))
         }
         val reqBuilder = Request.Builder().url(url).post(bodyBuilder.build())
-        if (!apiKey.isNullOrBlank()) reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+        if (cleanKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $cleanKey")
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("Cloud STT returned HTTP ${resp.code}.")
@@ -487,6 +560,8 @@ class VoiceController(
 
     fun release() {
         continuousAutoRestart = false
+        stitchFlushJob?.cancel()
+        stitcher.clear()
         stopCloudRecording(transcribe = false)
         runOnMain {
             runCatching { speechRecognizer?.destroy() }
@@ -498,27 +573,38 @@ class VoiceController(
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            _state.value = _state.value.copy(listening = true, error = null, statusNote = "Listening…")
+            _state.value = _state.value.copy(listening = true, error = null)
         }
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() {
+            stitchFlushJob?.cancel()
+        }
         override fun onRmsChanged(rmsdB: Float) {
             val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
             _state.value = _state.value.copy(rmsLevel = normalized)
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {
-            _state.value = _state.value.copy(listening = false, rmsLevel = 0f, statusNote = "Processing…")
+            _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
         }
         override fun onError(error: Int) {
             when (error) {
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
+                    consecutiveLocalFailures++
                     recreateRecognizerIfNeeded(forceRecreate = true)
-                    _state.value = VoiceState(listening = false, statusNote = "")
-                    if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                    if (stitcher.hasPending()) {
+                        flushBufferedNow()
+                    } else {
+                        _state.value = VoiceState(listening = false, statusNote = "")
+                        if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                    }
                 }
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    _state.value = VoiceState(listening = false, statusNote = "")
-                    if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                    if (stitcher.hasPending()) {
+                        flushBufferedNow()
+                    } else {
+                        _state.value = VoiceState(listening = false, statusNote = "")
+                        if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                    }
                 }
                 SpeechRecognizer.ERROR_AUDIO -> {
                     _state.value = VoiceState(listening = false, error = "Microphone audio error.")
@@ -529,23 +615,57 @@ class VoiceController(
                     onError?.invoke("Microphone permission needed.")
                 }
                 else -> {
-                    _state.value = VoiceState(listening = false, statusNote = "")
-                    if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                    consecutiveLocalFailures++
+                    if (stitcher.hasPending()) {
+                        flushBufferedNow()
+                    } else {
+                        _state.value = VoiceState(listening = false, statusNote = "")
+                        if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                    }
                 }
             }
         }
         override fun onResults(results: Bundle?) {
+            consecutiveLocalFailures = 0
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
-            _state.value = VoiceState(listening = false, partialTranscript = text, rmsLevel = 0f)
-            if (text.isNotEmpty()) {
-                onFinalTranscript?.invoke(text)
-            } else if (continuousAutoRestart) {
-                onSilenceRestartNeeded?.invoke()
+            if (text.isEmpty()) {
+                if (stitcher.hasPending()) flushBufferedNow()
+                else if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                return
+            }
+
+            when (val decision = stitcher.pushSegment(text)) {
+                is UtteranceStitcher.PushDecision.Empty -> {}
+                is UtteranceStitcher.PushDecision.FlushImmediately -> {
+                    stitchFlushJob?.cancel()
+                    _state.value = VoiceState(listening = false, partialTranscript = decision.combined, rmsLevel = 0f)
+                    onFinalTranscript?.invoke(decision.combined)
+                }
+                is UtteranceStitcher.PushDecision.WaitForMore -> {
+                    // Display accumulated full sentence & reopen recognizer quietly to hear any continuation!
+                    _state.value = VoiceState(
+                        listening = continuousAutoRestart,
+                        bufferingPause = true,
+                        partialTranscript = decision.partialCombined,
+                        rmsLevel = 0f,
+                        statusNote = "Keep speaking or pause 1.6s to run…"
+                    )
+                    if (continuousAutoRestart && activeVoiceEngineMode != VoiceEngineMode.VAD_AUDIO) {
+                        startAndroidRecognizerSession(forceRecreate = false)
+                    }
+                    stitchFlushJob?.cancel()
+                    stitchFlushJob = scope.launch {
+                        delay(decision.waitMs)
+                        if (stitcher.hasPending()) flushBufferedNow()
+                    }
+                }
             }
         }
         override fun onPartialResults(partialResults: Bundle?) {
             val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-            _state.value = _state.value.copy(partialTranscript = partial)
+            val prefix = stitcher.currentCombined()
+            val combined = if (prefix.isBlank()) partial else "$prefix $partial".trim()
+            _state.value = _state.value.copy(partialTranscript = combined)
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }

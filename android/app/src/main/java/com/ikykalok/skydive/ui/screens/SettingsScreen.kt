@@ -50,6 +50,7 @@ import com.ikykalok.skydive.core.config.CustomProviderConfig
 import com.ikykalok.skydive.core.config.ExecutionMode
 import com.ikykalok.skydive.core.config.SttMode
 import com.ikykalok.skydive.core.config.VerificationMode
+import com.ikykalok.skydive.core.config.VoiceEngineMode
 import com.ikykalok.skydive.core.config.VoiceMacro
 import com.ikykalok.skydive.core.providers.ApiAutoDetector
 import com.ikykalok.skydive.core.providers.DetectionResult
@@ -86,6 +87,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val settings by app.agentController.settings.collectAsState()
     val updateState by app.appUpdater.state.collectAsState()
+    val brainVerify by app.agentController.brainVerify.collectAsState()
 
     var apiKeyInput by remember { mutableStateOf("") }
     var connecting by remember { mutableStateOf(false) }
@@ -284,6 +286,9 @@ fun SettingsScreen(
             SettingSwitchRow("On-Device ML Kit OCR Fallback", "Reads Latin & Hindi/Devanagari labels missed by Accessibility.", settings.useOcrFallback) { c ->
                 app.agentController.updateSettings { it.copy(useOcrFallback = c) }
             }
+            SettingSwitchRow("Set-of-Mark Visual Boxes", "Draws numbered [N] boxes on frames sent to Vision AI for high-accuracy tapping.", settings.setOfMarkEnabled) { c ->
+                app.agentController.updateSettings { it.copy(setOfMarkEnabled = c) }
+            }
             SettingSwitchRow("Repeat-Action Loop Guard", "Stops stuck loops when the screen doesn't change.", settings.loopGuardEnabled) { c ->
                 app.agentController.updateSettings { it.copy(loopGuardEnabled = c) }
             }
@@ -321,6 +326,19 @@ fun SettingsScreen(
             }
             SettingSwitchRow("Volume Down x2 Kill Switch", "Double-press Volume Down within 1s to abort instantly.", settings.volumeKillSwitchEnabled) { c ->
                 app.agentController.updateSettings { it.copy(volumeKillSwitchEnabled = c) }
+            }
+            Text("Voice Engine: ${settings.voiceEngineMode.label}", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VoiceEngineMode.entries.forEach { ve ->
+                    CapsuleGhostButton(
+                        when (ve) {
+                            VoiceEngineMode.AUTO -> "Auto"
+                            VoiceEngineMode.STREAMING_STITCHER -> "Stitcher"
+                            VoiceEngineMode.VAD_AUDIO -> "Audio VAD"
+                        },
+                        onClick = { app.agentController.updateSettings { it.copy(voiceEngineMode = ve) } }
+                    )
+                }
             }
             Text("STT Engine: ${settings.sttMode.label}", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -419,6 +437,14 @@ fun SettingsScreen(
                     tracePreview = JsonlTraceLogger.readLatestTrace(context, 1200)
                     crashText = CrashLogger.readLast(context)
                 })
+                CapsuleGhostButton(
+                    if (brainVerify.checking) "Testing…" else "Test Brain",
+                    enabled = !brainVerify.checking,
+                    onClick = { app.agentController.verifyAiBrain() }
+                )
+            }
+            if (brainVerify.message.isNotBlank()) {
+                Text(brainVerify.message, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (brainVerify.ok == true) SkyDiveColors.AccentTeal else SkyDiveColors.ErrorCrimson)
             }
             doctorResults.forEach { chk ->
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {

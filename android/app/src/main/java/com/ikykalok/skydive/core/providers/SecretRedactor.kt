@@ -1,12 +1,42 @@
 package com.ikykalok.skydive.core.providers
 
 /**
- * Scrubs API keys, Authorization headers, query credentials, JWTs, and common
- * token shapes from error messages, logs, and run history.
+ * Sanitizes & scrubs API keys, Authorization headers, query credentials, JWTs,
+ * and common token shapes from error messages, logs, and run history.
  */
 object SecretRedactor {
     private const val MARK = "[redacted]"
     private const val MIN_SECRET_LEN = 6
+
+    private val zeroWidthRegex = Regex("""[\u200B-\u200D\uFEFF\u00A0]""")
+    private val controlCharRegex = Regex("""[\x00-\x1F\x7F]""")
+
+    /**
+     * Strictly sanitizes any pasted API key BEFORE saving or sending in HTTP headers:
+     * - Strips invisible zero-width spaces, control chars, newlines, and whitespace
+     * - Removes surrounding quotes ("..." or '...')
+     * - Strips accidental leading "Bearer " / "x-api-key:" prefixes
+     */
+    fun sanitizeApiKey(raw: String): String {
+        var s = raw.trim()
+        s = zeroWidthRegex.replace(s, "")
+        s = controlCharRegex.replace(s, "")
+        s = s.trim()
+        if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith('\'') && s.endsWith('\''))) {
+            if (s.length >= 2) s = s.substring(1, s.length - 1).trim()
+        }
+        if (s.startsWith("Bearer ", ignoreCase = true)) {
+            s = s.substring(7).trim()
+        }
+        return s.replace(" ", "").trim()
+    }
+
+    /** Returns a safe masked preview like `sk-o...1a2b` for diagnostic error messages. */
+    fun maskKeyPreview(raw: String): String {
+        val clean = sanitizeApiKey(raw)
+        if (clean.length <= 8) return "***"
+        return "${clean.take(5)}…${clean.takeLast(4)}"
+    }
 
     private val patterns: List<Pair<Regex, String>> = listOf(
         Regex("""\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{4,}""", RegexOption.IGNORE_CASE) to "$1 $MARK",
@@ -28,7 +58,7 @@ object SecretRedactor {
         if (text.isEmpty()) return text
         var out = text
         for (secret in knownSecrets.sortedByDescending { it.length }) {
-            val s = secret.trim()
+            val s = sanitizeApiKey(secret)
             if (s.length >= MIN_SECRET_LEN && out.contains(s)) {
                 out = out.replace(s, MARK)
             }
