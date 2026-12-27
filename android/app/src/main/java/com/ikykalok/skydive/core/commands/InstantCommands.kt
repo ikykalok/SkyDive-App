@@ -24,7 +24,7 @@ class InstantCommands {
 
         // Any connector, multi-step verb, Hindi postposition, or punctuation -> Full AI Planner!
         private val taskyConnectorRegex = Regex(
-            """\b(?:and|then|after|before|until|while|into|onto|with|for|from|aur|phir|fir|uske\s+baad|ke\s+baad|par|pe|mein|me|ko|karke|kar\s+ke|karo\s+aur|search|find|dhundo|khojo|play|chalao|type|likho|send|bhejo|tab|naya|new|check|dekho|batao|weather|score|news|message|msg|call|email|download|install|order|buy|book|click|tap|press|select|choose|open\s+kar|scroll|read|summarize|explain|what|how|why|who|where|kya|kaise)\b|[,;!?]|और|फिर|बाद|खोजो|सर्च|टैब|बजाओ|भेजो|लिखो|देखो|बताओ|क्या|कैसे""",
+            """\b(?:and|then|after|before|until|while|into|onto|with|for|from|aur|phir|fir|uske\s+baad|ke\s+baad|par|pe|mein|me|ko|karke|kar\s+ke|karo\s+aur|search|find|dhundo|khojo|play|chalao|type|likho|send|bhejo|tab|naya|new|check|dekho|batao|weather|score|news|message|msg|call|email|download|install|order|buy|book|click|tap|press|select|choose|open\s+kar|read|summarize|explain|what|how|why|who|where|kya|kaise)\b|[,;!?]|और|फिर|बाद|खोजो|सर्च|टैब|बजाओ|भेजो|लिखो|देखो|बताओ|क्या|कैसे""",
             RegexOption.IGNORE_CASE
         )
 
