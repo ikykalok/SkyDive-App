@@ -10,6 +10,7 @@
 - feat(android): SkyDive v1.0.5 — 5x speed engine, 120fps SpringAnimation cursor & single Floating Mic ON/OFF orb
 
 ## 🛠️ Fixes & Platform Stability
+- fix(ci,android): harden TypeAndSearch UI settle and verify GitHub Release publication for v1.0.5
 - fix(android): match Hinglish Chrome deep-links and throttle ScreenCaptureService to 4fps
 
 ## 🔒 Security & Seamless Updates
