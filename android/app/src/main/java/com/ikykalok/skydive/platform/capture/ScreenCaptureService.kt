@@ -55,6 +55,7 @@ class ScreenCaptureService : Service() {
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
     private var previousGrid: IntArray? = null
+    private var lastProcessedMs: Long = 0L
     @Volatile
     private var screenInteractive: Boolean = true
     private var receiverRegistered = false
@@ -230,7 +231,11 @@ class ScreenCaptureService : Service() {
             setOnImageAvailableListener({ reader ->
                 val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
-                    processImage(img, w, h, metrics.widthPixels, metrics.heightPixels)
+                    val now = System.currentTimeMillis()
+                    if (now - lastProcessedMs >= 250L) {
+                        lastProcessedMs = now
+                        processImage(img, w, h, metrics.widthPixels, metrics.heightPixels)
+                    }
                 } catch (e: Exception) {
                     CrashLogger.record(this@ScreenCaptureService, "FrameProcess", e)
                 } finally {

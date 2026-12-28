@@ -91,8 +91,18 @@ object DeepLinkRouter {
         RegexOption.IGNORE_CASE
     )
 
-    private val webSearchRegex = Regex(
-        """^(?:(?:open|launch)?\s*(?:chrome|google|browser)(?:\s+(?:kholo|open\s+karo|pe|par|mein|me))?\s*(?:,|and|&|aur|then|phir|pe|par|mein|me)?\s*)?(?:search|google|look\s+up|dhundo)\s+(?:for\s+)?(.+?)(?:\s+(?:on\s+google|on\s+chrome|in\s+chrome|search\s+karo|karo))?$""",
+    private val webQueryOnRegex = Regex(
+        """^(?:search|find|google|look\s+up|dhundo)\s+(?:for\s+)?(.+?)\s+(?:on|in|pe|par|mein)\s+(?:chrome|google|browser)(?:\s+(?:karo|par|mein))?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val webOpenAndSearchRegex = Regex(
+        """^(?:open|launch|start|go\s+to)?\s*(?:chrome|google|browser)(?:\s+(?:kholo|open\s+karo|chalao|pe|par|mein|me))?\s*(?:,|and|&|aur|then|phir|uske\s+baad|pe|par|mein|me)?\s*(?:search|find|google|look\s+up|dhundo|search\s+karo|nikalo)?\s+(.+?)(?:\s+(?:search\s+karo|search|dhundo|karo|dikhao|nikalo|google\s+karo))?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val bareWebSearchRegex = Regex(
+        """^(?:search|google|look\s+up|dhundo)\s+(?:for\s+)?(.+?)(?:\s+(?:search\s+karo|karo))?$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -198,12 +208,28 @@ object DeepLinkRouter {
             }
         }
 
-        // 5. Chrome / Google Search ("chrome kholo aur jaipur weather search karo")
-        if ("chrome" in primaryLow || "google" in primaryLow || "browser" in primaryLow || primaryLow.startsWith("search ")) {
-            webSearchRegex.find(primaryPart)?.let { m ->
+        // 5. Chrome / Google Search ("chrome kholo aur jaipur weather search karo", "search X on Google")
+        if ("chrome" in primaryLow || "google" in primaryLow || "browser" in primaryLow) {
+            webQueryOnRegex.find(primaryPart)?.let { m ->
                 val q = cleanQuery(m.groupValues[1])
                 if (q.isNotBlank() && q.length >= 2) {
                     return DeepLinkAction.WebSearch(q, preferChrome = "chrome" in primaryLow, remainingPrompt = remaining)
+                }
+            }
+            if ("search" in primaryLow || "dhundo" in primaryLow || "look up" in primaryLow || "find " in primaryLow) {
+                webOpenAndSearchRegex.find(primaryPart)?.let { m ->
+                    val q = cleanQuery(m.groupValues[1])
+                    if (q.isNotBlank() && q.length >= 2 && q.lowercase() !in setOf("chrome", "google", "browser") && q.split(' ').size <= 12) {
+                        return DeepLinkAction.WebSearch(q, preferChrome = "chrome" in primaryLow, remainingPrompt = remaining)
+                    }
+                }
+            }
+        }
+        if (primaryLow.startsWith("search ") || primaryLow.startsWith("google ") || primaryLow.startsWith("dhundo ")) {
+            bareWebSearchRegex.find(primaryPart)?.let { m ->
+                val q = cleanQuery(m.groupValues[1])
+                if (q.isNotBlank() && q.length >= 2 && q.split(' ').size <= 12) {
+                    return DeepLinkAction.WebSearch(q, preferChrome = false, remainingPrompt = remaining)
                 }
             }
         }
