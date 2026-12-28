@@ -58,6 +58,7 @@ jobs:
         env:
           BUMP_MODE: ${{ inputs.bump || 'auto' }}
           RUN_NUMBER: ${{ github.run_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git fetch --tags --force
           VER="$(cat VERSION 2>/dev/null | tr -d '[:space:]' | sed 's/^v//')"
@@ -80,7 +81,8 @@ jobs:
             VER="$(bump_semver "$VER" "$BUMP_MODE")"
           fi
           if [ "$BUMP_MODE" != "none" ]; then
-            while git rev-parse "v${VER}" >/dev/null 2>&1; do
+            # Only bump past versions that BOTH have a tag AND an actual published GitHub Release!
+            while git rev-parse "v${VER}" >/dev/null 2>&1 && gh release view "v${VER}" >/dev/null 2>&1; do
               VER="$(bump_semver "$VER" "patch")"
             done
           fi
@@ -267,3 +269,35 @@ jobs:
           prerelease: false
           make_latest: "true"
           files: ${{ runner.temp }}/final/*
+
+      - name: Verify release is live, non-draft, and marked latest on GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          TITLE: ${{ needs.prepare-release.outputs.release_title }}
+          APK_NAME: ${{ needs.prepare-release.outputs.apk_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          sleep 4
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::warning::Release $TAG not discoverable after softprops; creating directly via gh release create..."
+            gh release create "$TAG" "$RUNNER_TEMP/final"/* \
+              --title "$TITLE" \
+              --notes-file "$RUNNER_TEMP/release_body.md" \
+              --latest \
+              --target "$TARGET_SHA"
+          else
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          fi
+
+          LATEST_TAG="$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.tag_name')"
+          ASSET_NAMES="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          echo "Verified latest tag: $LATEST_TAG"
+          echo "Verified assets for $TAG:"
+          echo "$ASSET_NAMES"
+          if [ "$LATEST_TAG" != "$TAG" ]; then
+            echo "::error::Expected /releases/latest to be $TAG but got $LATEST_TAG"
+            exit 1
+          fi
+          echo "$ASSET_NAMES" | grep -Fx "$APK_NAME" >/dev/null
+          echo "$ASSET_NAMES" | grep -Fx "SHA256SUMS.txt" >/dev/null

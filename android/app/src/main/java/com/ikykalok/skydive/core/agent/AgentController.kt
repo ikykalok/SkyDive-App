@@ -1093,31 +1093,41 @@ class AgentController(
                 }
             }
             is AgentCommand.TypeAndSearch -> {
+                val fgBefore = SkyDiveAccessibilityService.currentForegroundPackage
                 // Step A: tap target node (e.g. Search icon/box) if provided
                 if (cmd.id != null && targetNode != null) {
                     if (s.showPointerArrow) {
                         TopHudOverlayService.animatePointerTap(targetNode.bounds.exactCenterX(), targetNode.bounds.exactCenterY(), "Search bar", s.arrowGlideMs)
-                        delay((s.arrowGlideMs * 0.85f).toLong())
+                        delay((s.arrowGlideMs * 0.7f).toLong())
                     }
                     if (!targetNode.isEditable || mode == ExecutionMode.DRIVE) {
                         ax?.dispatchTap(targetNode.bounds.exactCenterX(), targetNode.bounds.exactCenterY())
                     } else {
                         ax?.performNodeClick(cmd.id, targetNode.label, allowGestureFallback = true)
                     }
-                    delay(320L)
+                    if (!targetNode.isEditable) {
+                        ax?.awaitUiSettle(fgBefore, maxWaitMs = 450L, settleDebounceMs = 130L) ?: delay(240L)
+                    } else {
+                        delay(80L)
+                    }
                 }
-                // Step B: type into focused field (or node if still editable)
-                val typed = (cmd.id != null && ax?.performNodeSetText(cmd.id, cmd.text) == true) ||
+                // Step B: type into focused field (retry cleanly if search box took an extra beat to focus)
+                var typed = (cmd.id != null && ax?.performNodeSetText(cmd.id, cmd.text) == true) ||
                     (ax?.performFocusedSetText(cmd.text) == true)
+                if (!typed) {
+                    ax?.awaitUiSettle(fgBefore, maxWaitMs = 350L, settleDebounceMs = 110L) ?: delay(220L)
+                    typed = (cmd.id != null && ax?.performNodeSetText(cmd.id, cmd.text) == true) ||
+                        (ax?.performFocusedSetText(cmd.text) == true)
+                }
                 addStep("Typed \"${cmd.text.take(24)}\"${if (!typed) " (focusing)" else ""}")
-                delay(280L)
+                delay(120L)
                 // Step C: submit via IME Search / Enter
                 val (_, pt) = ax?.performImeEnterOrSearch() ?: (false to null)
                 if (s.showPointerArrow && pt != null) {
-                    TopHudOverlayService.animatePointerTap(pt.first, pt.second, "Search", 220L)
+                    TopHudOverlayService.animatePointerTap(pt.first, pt.second, "Search", s.arrowGlideMs)
                 }
                 addStep("Submitted search")
-                delay(600L)
+                ax?.awaitUiSettle(fgBefore, maxWaitMs = 650L, settleDebounceMs = 140L) ?: delay(280L)
             }
             is AgentCommand.PressElement -> {
                 targetNode?.let {
