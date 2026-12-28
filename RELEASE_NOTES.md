@@ -9,6 +9,9 @@
 ## 🚀 New Features
 - feat(android): SkyDive v1.0.5 — 5x speed engine, 120fps SpringAnimation cursor & single Floating Mic ON/OFF orb
 
+## 🛠️ Fixes & Platform Stability
+- fix(android): match Hinglish Chrome deep-links and throttle ScreenCaptureService to 4fps
+
 ## 🔒 Security & Seamless Updates
 - Signed with SkyDive's permanent release keystore (SHA-256 verified).
 - Monotonic `versionCode` guarantees `SkyDive-v1.0.5.apk` installs straight over previous releases without uninstalling.
