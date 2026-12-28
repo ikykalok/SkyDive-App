@@ -82,7 +82,7 @@ jobs:
           fi
           if [ "$BUMP_MODE" != "none" ]; then
             # Only bump past versions that BOTH have a tag AND an actual published GitHub Release!
-            while git rev-parse "v${VER}" >/dev/null 2>&1 && gh release view "v${VER}" >/dev/null 2>&1; do
+            while git rev-parse "v${VER}" >/dev/null 2>&1 && gh release view "v${VER}" -R "${{ github.repository }}" >/dev/null 2>&1; do
               VER="$(bump_semver "$VER" "patch")"
             done
           fi
@@ -259,45 +259,51 @@ jobs:
           } >> "$RUNNER_TEMP/release_body.md"
           ls -lh "$RUNNER_TEMP/final"
 
-      - name: Publish Official GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare-release.outputs.tag }}
-          name: ${{ needs.prepare-release.outputs.release_title }}
-          body_path: ${{ runner.temp }}/release_body.md
-          draft: false
-          prerelease: false
-          make_latest: "true"
-          files: ${{ runner.temp }}/final/*
-
-      - name: Verify release is live, non-draft, and marked latest on GitHub
+      - name: Publish & Verify Official GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
           TITLE: ${{ needs.prepare-release.outputs.release_title }}
           APK_NAME: ${{ needs.prepare-release.outputs.apk_name }}
           TARGET_SHA: ${{ github.sha }}
         run: |
-          sleep 4
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::warning::Release $TAG not discoverable after softprops; creating directly via gh release create..."
+          if gh api "repos/${REPO}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG..."
+            gh release upload "$TAG" "$RUNNER_TEMP/final"/* --clobber -R "$REPO"
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$RUNNER_TEMP/release_body.md" \
+              --draft=false \
+              --prerelease=false \
+              --latest \
+              -R "$REPO"
+          else
+            if gh api "repos/${REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+              echo "Removing orphan release-less tag $TAG before creating official release..."
+              gh api -X DELETE "repos/${REPO}/git/refs/tags/${TAG}" || true
+            fi
+            echo "Creating official GitHub Release $TAG on commit $TARGET_SHA..."
             gh release create "$TAG" "$RUNNER_TEMP/final"/* \
               --title "$TITLE" \
               --notes-file "$RUNNER_TEMP/release_body.md" \
+              --target "$TARGET_SHA" \
               --latest \
-              --target "$TARGET_SHA"
-          else
-            gh release edit "$TAG" --draft=false --prerelease=false --latest
+              -R "$REPO"
           fi
 
-          LATEST_TAG="$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.tag_name')"
-          ASSET_NAMES="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          sleep 3
+          REL_JSON="$(gh api "repos/${REPO}/releases/tags/${TAG}")"
+          echo "$REL_JSON" | python3 -c "import json, sys; d=json.load(sys.stdin); print('Release:', d['tag_name'], 'id=', d['id'], 'draft=', d['draft'], 'url=', d['html_url']); print('Assets:', [(a['name'], a['size']) for a in d.get('assets', [])])"
+          LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name')"
+          ASSET_NAMES="$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name')"
           echo "Verified latest tag: $LATEST_TAG"
-          echo "Verified assets for $TAG:"
-          echo "$ASSET_NAMES"
           if [ "$LATEST_TAG" != "$TAG" ]; then
             echo "::error::Expected /releases/latest to be $TAG but got $LATEST_TAG"
             exit 1
           fi
           echo "$ASSET_NAMES" | grep -Fx "$APK_NAME" >/dev/null
           echo "$ASSET_NAMES" | grep -Fx "SHA256SUMS.txt" >/dev/null
+          DL_CODE="$(curl -sI -L -o /dev/null -w "%{http_code}" "https://github.com/${REPO}/releases/download/${TAG}/${APK_NAME}")"
+          echo "Public APK download HTTP status: $DL_CODE"
+          [ "$DL_CODE" = "200" ]
