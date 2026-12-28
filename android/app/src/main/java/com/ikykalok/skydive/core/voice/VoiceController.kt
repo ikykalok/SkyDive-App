@@ -98,6 +98,11 @@ class VoiceController(
 
     @Volatile
     private var recordingCloud = false
+    @Volatile
+    private var lastPartialSegment: String = ""
+    @Volatile
+    private var manualStopPending = false
+    private var manualStopFlushJob: Job? = null
     private var cloudConfig: CloudSttConfig? = null
     private var activeLanguageCode: String = "auto"
     private var activeWideEndpointing: Boolean = true
@@ -201,6 +206,9 @@ class VoiceController(
     }
 
     private fun startAndroidRecognizerSession(forceRecreate: Boolean) {
+        lastPartialSegment = ""
+        manualStopPending = false
+        manualStopFlushJob?.cancel()
         recreateRecognizerIfNeeded(forceRecreate)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -245,14 +253,24 @@ class VoiceController(
             }
     }
 
-    /** Immediately flushes any buffered paused speech segments and runs them as one prompt! */
+    /** Immediately flushes any buffered paused speech segments AND preserves partial spoken words! */
     fun flushBufferedNow() {
         stitchFlushJob?.cancel()
-        val full = stitcher.flush()
+        manualStopFlushJob?.cancel()
+        val extraPartial = lastPartialSegment.trim()
+        lastPartialSegment = ""
+        val buffered = stitcher.flush()
+        val full = listOf(buffered, extraPartial)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
         if (full.isNotEmpty()) {
             runOnMain { runCatching { speechRecognizer?.cancel() } }
             _state.value = VoiceState(listening = false, bufferingPause = false, partialTranscript = full)
             onFinalTranscript?.invoke(full)
+        } else {
+            _state.value = VoiceState(listening = false, bufferingPause = false, partialTranscript = "")
         }
     }
 
@@ -410,14 +428,32 @@ class VoiceController(
             stopCloudRecording(transcribe = true)
             return
         }
+        manualStopPending = true
         runOnMain {
             runCatching { speechRecognizer?.stopListening() }
-            _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
+            _state.value = _state.value.copy(listening = false, rmsLevel = 0f, statusNote = "Processing speech…")
+        }
+        // If user tapped Mic OFF mid-sentence and OEM SpeechRecognizer delays/skips onResults, flush preserved partial words cleanly!
+        manualStopFlushJob?.cancel()
+        manualStopFlushJob = scope.launch {
+            delay(280L)
+            if (manualStopPending && (stitcher.hasPending() || lastPartialSegment.isNotBlank())) {
+                manualStopPending = false
+                flushBufferedNow()
+            } else {
+                manualStopPending = false
+                if (_state.value.statusNote == "Processing speech…") {
+                    _state.value = _state.value.copy(statusNote = "")
+                }
+            }
         }
     }
 
     fun cancelListening() {
         continuousAutoRestart = false
+        manualStopPending = false
+        manualStopFlushJob?.cancel()
+        lastPartialSegment = ""
         stitchFlushJob?.cancel()
         stitcher.clear()
         stopCloudRecording(transcribe = false)
@@ -587,38 +623,48 @@ class VoiceController(
             _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
         }
         override fun onError(error: Int) {
+            manualStopFlushJob?.cancel()
+            val hasSpeech = stitcher.hasPending() || lastPartialSegment.isNotBlank()
             when (error) {
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
                     consecutiveLocalFailures++
                     recreateRecognizerIfNeeded(forceRecreate = true)
-                    if (stitcher.hasPending()) {
+                    if (hasSpeech) {
+                        manualStopPending = false
                         flushBufferedNow()
                     } else {
+                        manualStopPending = false
                         _state.value = VoiceState(listening = false, statusNote = "")
                         if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
                     }
                 }
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    if (stitcher.hasPending()) {
+                    if (hasSpeech) {
+                        manualStopPending = false
                         flushBufferedNow()
                     } else {
+                        manualStopPending = false
                         _state.value = VoiceState(listening = false, statusNote = "")
                         if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
                     }
                 }
                 SpeechRecognizer.ERROR_AUDIO -> {
+                    manualStopPending = false
                     _state.value = VoiceState(listening = false, error = "Microphone audio error.")
                     onError?.invoke("Microphone audio error.")
                 }
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    manualStopPending = false
                     _state.value = VoiceState(listening = false, error = "Microphone permission needed.")
                     onError?.invoke("Microphone permission needed.")
                 }
                 else -> {
                     consecutiveLocalFailures++
-                    if (stitcher.hasPending()) {
+                    if (hasSpeech) {
+                        manualStopPending = false
                         flushBufferedNow()
                     } else {
+                        manualStopPending = false
                         _state.value = VoiceState(listening = false, statusNote = "")
                         if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
                     }
@@ -627,10 +673,23 @@ class VoiceController(
         }
         override fun onResults(results: Bundle?) {
             consecutiveLocalFailures = 0
+            manualStopFlushJob?.cancel()
+            lastPartialSegment = ""
+            val wasManualStop = manualStopPending
+            manualStopPending = false
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
             if (text.isEmpty()) {
                 if (stitcher.hasPending()) flushBufferedNow()
-                else if (continuousAutoRestart) onSilenceRestartNeeded?.invoke()
+                else if (continuousAutoRestart && !wasManualStop) onSilenceRestartNeeded?.invoke()
+                return
+            }
+
+            // If user tapped Mic OFF to finalize immediately, run full combined text right now!
+            if (wasManualStop) {
+                val combinedNow = listOf(stitcher.flush(), text).filter { it.isNotBlank() }.joinToString(" ").trim()
+                stitchFlushJob?.cancel()
+                _state.value = VoiceState(listening = false, bufferingPause = false, partialTranscript = combinedNow, rmsLevel = 0f)
+                onFinalTranscript?.invoke(combinedNow)
                 return
             }
 
@@ -642,27 +701,28 @@ class VoiceController(
                     onFinalTranscript?.invoke(decision.combined)
                 }
                 is UtteranceStitcher.PushDecision.WaitForMore -> {
-                    // Display accumulated full sentence & reopen recognizer quietly to hear any continuation!
+                    // Display accumulated full sentence & reopen recognizer cleanly for continuation or 2.2s auto-run!
                     _state.value = VoiceState(
-                        listening = continuousAutoRestart,
+                        listening = true,
                         bufferingPause = true,
                         partialTranscript = decision.partialCombined,
                         rmsLevel = 0f,
-                        statusNote = "Keep speaking or pause 1.6s to run…"
+                        statusNote = "Keep speaking or pause 2.2s / tap Mic to run"
                     )
-                    if (continuousAutoRestart && activeVoiceEngineMode != VoiceEngineMode.VAD_AUDIO) {
+                    if (activeVoiceEngineMode != VoiceEngineMode.VAD_AUDIO) {
                         startAndroidRecognizerSession(forceRecreate = false)
                     }
                     stitchFlushJob?.cancel()
                     stitchFlushJob = scope.launch {
-                        delay(decision.waitMs)
+                        delay(decision.waitMs.coerceAtLeast(2000L))
                         if (stitcher.hasPending()) flushBufferedNow()
                     }
                 }
             }
         }
         override fun onPartialResults(partialResults: Bundle?) {
-            val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+            val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
+            if (partial.isNotBlank()) lastPartialSegment = partial
             val prefix = stitcher.currentCombined()
             val combined = if (prefix.isBlank()) partial else "$prefix $partial".trim()
             _state.value = _state.value.copy(partialTranscript = combined)

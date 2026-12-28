@@ -203,6 +203,9 @@ class LlmClient(
                 if (vendor == "openai" && (modelName.startsWith("o") || modelName.contains("gpt-5"))) {
                     put("reasoning_effort", "low")
                 }
+                if (vendor in setOf("groq", "cerebras") && ("qwen" in modelName.lowercase() || "deepseek" in modelName.lowercase())) {
+                    put("reasoning_effort", "none")
+                }
             }
             put("messages", buildJsonArray {
                 messages.forEachIndexed { idx, msg ->

@@ -169,6 +169,7 @@ dependencies {
     implementation(libs.okhttp.sse)
     implementation(libs.mlkit.text.latin)
     implementation(libs.mlkit.text.devanagari)
+    implementation(libs.androidx.dynamicanimation)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

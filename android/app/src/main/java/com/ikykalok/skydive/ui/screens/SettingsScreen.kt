@@ -48,6 +48,7 @@ import com.ikykalok.skydive.core.config.CapsuleSize
 import com.ikykalok.skydive.core.config.ControlPacing
 import com.ikykalok.skydive.core.config.CustomProviderConfig
 import com.ikykalok.skydive.core.config.ExecutionMode
+import com.ikykalok.skydive.core.config.SpeedProfile
 import com.ikykalok.skydive.core.config.SttMode
 import com.ikykalok.skydive.core.config.VerificationMode
 import com.ikykalok.skydive.core.config.VoiceEngineMode
@@ -270,15 +271,34 @@ fun SettingsScreen(
 
         // 2. Modes, Pointer Arrow & Speed
         StationeryCard {
-            Text("2. Modes, Pointer Arrow & Speed", style = MaterialTheme.typography.titleMedium)
-            SettingSwitchRow("Show Animated Navigation Arrow", "Full-screen gliding cursor before every tap or scroll.", settings.showPointerArrow) { c ->
+            Text("2. Execution Speed & Navigation Arrow", style = MaterialTheme.typography.titleMedium)
+            Text("Speed Profile: ${settings.speedProfile.label}", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SpeedProfile.entries.forEach { sp ->
+                    CapsuleGhostButton(
+                        if (settings.speedProfile == sp) "${sp.label} ✓" else sp.label,
+                        onClick = {
+                            app.agentController.updateSettings {
+                                it.copy(speedProfile = sp, arrowGlideMs = sp.glideMs)
+                            }
+                        }
+                    )
+                }
+            }
+            SettingSwitchRow("Ultra-Fast Accessibility Mode", "Skips screenshot uploads completely for <500ms tasks using live UI tree + OCR.", settings.ultraFastAccessibilityMode) { c ->
+                app.agentController.updateSettings { it.copy(ultraFastAccessibilityMode = c) }
+            }
+            SettingSwitchRow("Smart Android Deep-Links", "Jumps directly to YouTube searches, Chrome lookups & Settings (saves 4-6 steps).", settings.deepLinksEnabled) { c ->
+                app.agentController.updateSettings { it.copy(deepLinksEnabled = c) }
+            }
+            SettingSwitchRow("Show Animated Navigation Arrow", "Hardware 120fps gliding cursor before taps & scrolls.", settings.showPointerArrow) { c ->
                 app.agentController.updateSettings { it.copy(showPointerArrow = c) }
             }
             Text("Arrow Glide Speed: ${settings.arrowGlideMs}ms", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                CapsuleGhostButton("Fast (220ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 220L) } })
-                CapsuleGhostButton("Smooth (320ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 320L) } })
-                CapsuleGhostButton("Calm (450ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 450L) } })
+                CapsuleGhostButton("Snap (160ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 160L) } })
+                CapsuleGhostButton("Smooth (190ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 190L) } })
+                CapsuleGhostButton("Calm (260ms)", onClick = { app.agentController.updateSettings { it.copy(arrowGlideMs = 260L) } })
             }
             SettingSwitchRow("Check Each Step (check_steps)", "Verifies screen changed after actions; auto-retries with gesture tap.", settings.checkEachStep) { c ->
                 app.agentController.updateSettings { it.copy(checkEachStep = c) }
@@ -306,10 +326,13 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Voice, Hands-Free & Live Mode
+        // 3. Voice, Floating Mic & Live Mode
         StationeryCard {
-            Text("3. Voice, Hands-Free & Live Mode", style = MaterialTheme.typography.titleMedium)
-            SettingSwitchRow("Hands-Free Continuous Listening", "Automatically listens again after each task without tapping Mic.", settings.handsFreeContinuous) { c ->
+            Text("3. Voice, Floating Mic & Live Mode", style = MaterialTheme.typography.titleMedium)
+            SettingSwitchRow("Minimize App on Start", "Moves SkyDive to background after Start so your phone screen stays clean.", settings.minimizeOnStart) { c ->
+                app.agentController.updateSettings { it.copy(minimizeOnStart = c) }
+            }
+            SettingSwitchRow("Hands-Free Auto-Reopen", "Automatically reopens mic after each task (Off = calm Tap-ON/OFF Mic orb).", settings.handsFreeContinuous) { c ->
                 app.agentController.updateSettings { it.copy(handsFreeContinuous = c) }
             }
             SettingSwitchRow("Live Mode (Voice + Screen)", "Continuous voice + screen observation across all AI providers.", settings.liveModeEnabled) { c ->

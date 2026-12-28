@@ -93,6 +93,19 @@ enum class ControlPacing(val label: String, val delayMs: Long) {
 }
 
 @Serializable
+enum class SpeedProfile(
+    val label: String,
+    val settleCapMs: Long,
+    val settleDebounceMs: Long,
+    val glideMs: Long,
+    val sendVisionImages: Boolean
+) {
+    FAST_TURBO("Fast Turbo", 950L, 110L, 160L, false),
+    BALANCED("Balanced", 1250L, 150L, 190L, true),
+    ACCURATE("Accurate", 1600L, 210L, 230L, true)
+}
+
+@Serializable
 enum class SttEngine(val id: String, val label: String) {
     ON_DEVICE("on-device", "On-Device (Android)"),
     OPENAI("openai:gpt-4o-mini-transcribe", "OpenAI Transcribe"),
@@ -166,17 +179,22 @@ data class SkyDiveSettings(
     val setOfMarkEnabled: Boolean = true,
     val hudCapsuleSize: CapsuleSize = CapsuleSize.COMPACT,
     val pacing: ControlPacing = ControlPacing.BALANCED,
-    val arrowGlideMs: Long = 320L,
+    val speedProfile: SpeedProfile = SpeedProfile.BALANCED,
+    val arrowGlideMs: Long = 190L,
     val maxStepsPerTask: Int = 25,
     val loopGuardEnabled: Boolean = true,
     val checkEachStep: Boolean = true,
     val verificationMode: VerificationMode = VerificationMode.DUAL,
     val useOcrFallback: Boolean = true,
+    val smartOcrThreshold: Int = 6,
+    val deepLinksEnabled: Boolean = true,
+    val ultraFastAccessibilityMode: Boolean = false,
+    val minimizeOnStart: Boolean = true,
     val instantCommandsEnabled: Boolean = true,
     val showNumberedControlsShortcut: Boolean = false,
 
-    // Voice, Hands-Free Continuous Listening & Live Mode
-    val handsFreeContinuous: Boolean = true,
+    // Voice, Tap-ON/OFF Floating Mic & Live Mode
+    val handsFreeContinuous: Boolean = false,
     val liveModeEnabled: Boolean = false,
     val voiceEngineMode: VoiceEngineMode = VoiceEngineMode.AUTO,
     val utteranceStitchWindowMs: Long = 1600L,
@@ -207,8 +225,8 @@ data class SkyDiveSettings(
     val appPrivacyRules: Map<String, AppPrivacyRule> = emptyMap(),
     val appNotes: Map<String, String> = emptyMap(),
 
-    // Capture Tuning
-    val jpegQuality: Int = 70,
+    // Capture Tuning (540px JPEG 55 = ultra-fast <30KB frames)
+    val jpegQuality: Int = 55,
     val frameDiffThreshold: Float = 1.5f,
 
     // Workflows & Macros

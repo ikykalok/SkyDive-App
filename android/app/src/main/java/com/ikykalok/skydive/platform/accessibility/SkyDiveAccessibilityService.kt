@@ -15,6 +15,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.ikykalok.skydive.SkyDiveApplication
 import com.ikykalok.skydive.core.config.AppPrivacyRule
 import com.ikykalok.skydive.core.safety.SafetyGate
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 data class UiElementNode(
@@ -59,6 +63,12 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         @Volatile
         var lastVisibleNodes: List<UiElementNode> = emptyList()
             private set
+
+        @Volatile
+        var lastUiEventMs: Long = 0L
+            private set
+
+        private val uiEvents = MutableSharedFlow<Long>(replay = 0, extraBufferCapacity = 16)
     }
 
     override fun onServiceConnected() {
@@ -80,11 +90,44 @@ class SkyDiveAccessibilityService : AccessibilityService() {
         if (pkg.isNotBlank() && pkg != packageName) {
             currentForegroundPackage = pkg
         }
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
+        val t = event.eventType
+        if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            t == AccessibilityEvent.TYPE_VIEW_FOCUSED
         ) {
-            runCatching { refreshPasswordRects() }
+            val now = System.currentTimeMillis()
+            lastUiEventMs = now
+            uiEvents.tryEmit(now)
+            if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || t == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+                runCatching { refreshPasswordRects() }
+            }
         }
+    }
+
+    /**
+     * Event-driven UI settle: wakes up immediately once Accessibility reports window/content changes
+     * (+ tiny settle debounce) instead of wasting 1200-3500ms on blind sleep!
+     */
+    suspend fun awaitUiSettle(
+        previousPkg: String?,
+        targetPkg: String? = null,
+        actionStartMs: Long = System.currentTimeMillis(),
+        maxWaitMs: Long = 1250L,
+        settleDebounceMs: Long = 150L
+    ) {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        if (!targetPkg.isNullOrBlank()) {
+            while (System.currentTimeMillis() < deadline) {
+                if (currentForegroundPackage.equals(targetPkg, ignoreCase = true)) break
+                val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+                withTimeoutOrNull(minOf(rem, 250L)) { uiEvents.first() }
+            }
+        } else {
+            withTimeoutOrNull(maxWaitMs.coerceAtMost(900L)) {
+                uiEvents.first { ts -> ts >= actionStartMs || (!previousPkg.isNullOrBlank() && currentForegroundPackage != previousPkg) }
+            }
+        }
+        delay(settleDebounceMs.coerceIn(60L, 350L))
     }
 
     override fun onInterrupt() {

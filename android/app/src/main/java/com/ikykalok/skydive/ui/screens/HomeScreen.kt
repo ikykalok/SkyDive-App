@@ -278,7 +278,7 @@ fun HomeScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = if (settings.apiConnected) "${settings.providerDisplayName} • ${settings.modelId} • Safety: ${settings.approvalTier.title}"
+                        text = if (settings.apiConnected) "${settings.providerDisplayName} • ${settings.modelId} • ${if (settings.ultraFastAccessibilityMode) "Ultra-Fast AX" else settings.speedProfile.label}"
                         else "Connect any AI key above to unlock full tasks",
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -298,7 +298,7 @@ fun HomeScreen(
 
             val active = uiState.sessionActive || uiState.isRunning || voiceState.listening || TopHudOverlayService.isRunning
             CapsulePrimaryButton(
-                text = if (active) "Stop SkyDive" else "Start SkyDive (Hands-Free)",
+                text = if (active) "Stop SkyDive" else "Start SkyDive (Floating Mic)",
                 containerColor = if (active) SkyDiveColors.ErrorCrimson else SkyDiveColors.AccentTeal,
                 onClick = {
                     if (active) {

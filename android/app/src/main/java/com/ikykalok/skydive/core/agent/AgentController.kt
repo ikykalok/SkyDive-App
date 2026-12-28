@@ -10,6 +10,8 @@ import android.os.VibratorManager
 import com.ikykalok.skydive.BuildConfig
 import com.ikykalok.skydive.core.commands.AgentCommand
 import com.ikykalok.skydive.core.commands.CommandParser
+import com.ikykalok.skydive.core.commands.DeepLinkAction
+import com.ikykalok.skydive.core.commands.DeepLinkRouter
 import com.ikykalok.skydive.core.commands.GridMath
 import com.ikykalok.skydive.core.commands.GridState
 import com.ikykalok.skydive.core.commands.IncrementalLineBuffer
@@ -18,6 +20,7 @@ import com.ikykalok.skydive.core.commands.LocalTools
 import com.ikykalok.skydive.core.config.ApprovalTier
 import com.ikykalok.skydive.core.config.ExecutionMode
 import com.ikykalok.skydive.core.config.SkyDiveSettings
+import com.ikykalok.skydive.core.config.SpeedProfile
 import com.ikykalok.skydive.core.config.SttEngine
 import com.ikykalok.skydive.core.config.VerificationMode
 import com.ikykalok.skydive.core.providers.ChatMessage
@@ -177,6 +180,24 @@ class AgentController(
                 completedStepsThisTurn.all { it.startsWith("open ", ignoreCase = true) || it.startsWith("wait ", ignoreCase = true) }
             return onlyOpenedApp
         }
+
+        /**
+         * Smart OCR Gating (`SkyDive v1.0.5`):
+         * Skips slow ML Kit OCR (~900ms CPU) whenever Accessibility already gives >=6 labeled
+         * interactive controls, UNLESS we hit a retry loop or user asked to read on-screen text.
+         */
+        fun shouldRunOcr(
+            nodes: List<UiElementNode>,
+            threshold: Int = 6,
+            loopRetry: Boolean = false,
+            prompt: String = ""
+        ): Boolean {
+            val labeledInteractive = nodes.count { it.label.isNotBlank() && (it.isClickable || it.isEditable) }
+            if (labeledInteractive < threshold.coerceIn(2, 20)) return true
+            if (loopRetry) return true
+            val low = prompt.lowercase()
+            return "read" in low || "ocr" in low || "image" in low || "photo" in low || "text" in low || "padh" in low
+        }
     }
 
     init {
@@ -311,17 +332,28 @@ class AgentController(
         hapticTick()
     }
 
-    fun startHandsFreeSession() {
+    fun startFloatingSession() {
         val s = currentSettings()
         if (s.topHudEnabled) TopHudOverlayService.start(context)
+        val autoListen = s.handsFreeContinuous || s.liveModeEnabled
         _uiState.value = _uiState.value.copy(
             sessionActive = true,
-            micMuted = false,
+            micMuted = !autoListen,
             showArrow = s.showPointerArrow,
-            statusText = "Hands-free listening…"
+            statusText = if (autoListen) "Listening…" else "Tap Mic anytime"
         )
-        TopHudOverlayService.parkPointerIdle()
-        startVoiceListening()
+        if (autoListen) {
+            startVoiceListening()
+        }
+        hapticTick()
+    }
+
+    fun startHandsFreeSession() = startFloatingSession()
+
+    fun stopVoiceMicAndRun() {
+        _uiState.value = _uiState.value.copy(micMuted = true)
+        voiceController.stopListening()
+        hapticTick()
     }
 
     fun toggleHandsFreeMute() {
@@ -540,7 +572,37 @@ class AgentController(
                     }
                 }
 
-                // 2. Always read LIVE active provider + key (zero stale OpenRouter fallback!)
+                // 2. Smart Android Deep-Link Fast Path (turns 5-7 slow LLM steps into ~300ms + continues if follow-up steps exist!)
+                var plannerPrompt = prompt
+                val stepHistory = mutableListOf<String>()
+                if (s.deepLinksEnabled && mode != ExecutionMode.GUIDE && mode != ExecutionMode.DRY_RUN) {
+                    val dl = DeepLinkRouter.match(prompt)
+                    if (dl != null) {
+                        val td0 = System.currentTimeMillis()
+                        val fgBefore = SkyDiveAccessibilityService.currentForegroundPackage
+                        if (s.showPointerArrow) {
+                            TopHudOverlayService.animatePointerTap(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f, dl.label.take(20), s.arrowGlideMs)
+                        }
+                        executeDeepLink(dl)
+                        addStep("Fast launch: ${dl.label}")
+                        SkyDiveAccessibilityService.instance?.awaitUiSettle(
+                            previousPkg = fgBefore,
+                            targetPkg = dl.targetPackage,
+                            actionStartMs = td0,
+                            maxWaitMs = s.speedProfile.settleCapMs.coerceAtLeast(1400L),
+                            settleDebounceMs = 220L
+                        ) ?: delay(700L)
+                        hapticTick()
+                        if (dl.remainingPrompt.isNullOrBlank()) {
+                            finishRun(prompt, mode, "local:deeplink", "Opened ${dl.label}", ClockBreakdown(dispatchMs = System.currentTimeMillis() - td0))
+                            return@launch
+                        }
+                        stepHistory.add("deep_link: opened ${dl.label}")
+                        plannerPrompt = "${dl.remainingPrompt} (Context: ${dl.label} is already open on screen)"
+                    }
+                }
+
+                // 3. Always read LIVE active provider + key (zero stale OpenRouter fallback!)
                 val liveSettings = currentSettings()
                 if (!liveSettings.apiConnected || liveSettings.providerId.isBlank()) {
                     showError("Paste your API key on Home and tap Connect first.", "Connect API")
@@ -554,11 +616,13 @@ class AgentController(
                 val apiKey = resolveActiveKey(liveSettings, activeVendor)
                 val customHeaders = customProvider?.customHeaders.orEmpty()
                 val useNorm1000 = LlmClient.usesNorm1000(activeVendor, activeModel)
+                val speed = if (liveSettings.ultraFastAccessibilityMode) SpeedProfile.FAST_TURBO else liveSettings.speedProfile
+                val allowVisionFrame = speed.sendVisionImages && !liveSettings.ultraFastAccessibilityMode && liveSettings.modelSupportsVision
 
-                val stepHistory = mutableListOf<String>()
                 var taskDone = false
                 var obsTotal = 0L; var infTotal = 0L; var actTotal = 0L
                 val maxSteps = liveSettings.maxStepsPerTask.coerceIn(5, 30)
+                var forceOcrNextTurn = false
 
                 for (stepIdx in 1..maxSteps) {
                     _uiState.value = _uiState.value.copy(
@@ -568,17 +632,19 @@ class AgentController(
 
                     val tObs0 = System.currentTimeMillis()
                     TopHudOverlayService.setCleanCaptureHidden(true)
-                    delay(32L)
+                    delay(24L)
                     val ax = SkyDiveAccessibilityService.instance
                     val fgPkg = SkyDiveAccessibilityService.currentForegroundPackage
                     var nodes = ax?.extractInteractiveNodes(
                         privatePackage = if (liveSettings.privateModeEnabled) liveSettings.privateAppPackage.ifBlank { null } else null
                     ).orEmpty()
-                    val rawFrame = pendingInspectCrop ?: ScreenCaptureService.latestJpegFrame
+                    val rawFrame = if (allowVisionFrame || liveSettings.useOcrFallback) {
+                        pendingInspectCrop ?: ScreenCaptureService.latestJpegFrame
+                    } else null
                     pendingInspectCrop = null
                     TopHudOverlayService.setCleanCaptureHidden(false)
 
-                    if (liveSettings.useOcrFallback && rawFrame != null && nodes.size < 45) {
+                    if (liveSettings.useOcrFallback && rawFrame != null && shouldRunOcr(nodes, liveSettings.smartOcrThreshold, forceOcrNextTurn, plannerPrompt)) {
                         val includeDevanagari = liveSettings.sttLanguage in setOf("auto", "hi", "hi-Latn")
                         nodes = ScreenOcrEngine.mergeOcrNodes(
                             jpegBytes = rawFrame,
@@ -589,9 +655,12 @@ class AgentController(
                             includeDevanagari = includeDevanagari
                         )
                     }
+                    forceOcrNextTurn = false
 
                     // Set-of-Mark: draw crisp numbered [N] boxes ONLY on copy sent to Vision LLM!
-                    val frameForModel = if (liveSettings.setOfMarkEnabled && rawFrame != null && nodes.isNotEmpty()) {
+                    val frameForModel = if (!allowVisionFrame) {
+                        null
+                    } else if (liveSettings.setOfMarkEnabled && rawFrame != null && nodes.isNotEmpty()) {
                         SetOfMarkRenderer.render(rawFrame, nodes, dm.widthPixels, dm.heightPixels, liveSettings.jpegQuality)
                     } else {
                         rawFrame
@@ -600,14 +669,14 @@ class AgentController(
                     obsTotal += (System.currentTimeMillis() - tObs0)
 
                     val systemPrompt = buildFreefallAndroidPrompt(mode, nodes, liveSettings, fgPkg, useNorm1000)
-                    val userContent = buildTurnContext(prompt, stepHistory, fgPkg, stepIdx, maxSteps)
+                    val userContent = buildTurnContext(plannerPrompt, stepHistory, fgPkg, stepIdx, maxSteps)
                     val messages = listOf(ChatMessage("system", systemPrompt), ChatMessage("user", userContent))
                     val buffer = IncrementalLineBuffer(dm.widthPixels, dm.heightPixels, useNorm1000)
                     val tInf0 = System.currentTimeMillis()
                     var sawFirst = false
                     var stepActed = false
                     var lastMutatingCmd: AgentCommand? = null
-                    var lastTurnCompletedLines = mutableListOf<String>()
+                    val lastTurnCompletedLines = mutableListOf<String>()
                     var loopBreakHint: String? = null
                     var anyParsedCommand = false
                     var stopRequested = false
@@ -623,7 +692,7 @@ class AgentController(
                                 apiKey = apiKey,
                                 messages = messages,
                                 jpegFrame = frameForModel,
-                                maxTokens = 650,
+                                maxTokens = if (mode == ExecutionMode.GUIDE) 550 else 280,
                                 customHeaders = customHeaders
                             ).collect { delta ->
                                 if (stopRequested) return@collect
@@ -640,7 +709,7 @@ class AgentController(
                                 for (cmd in cmds) {
                                     anyParsedCommand = true
                                     if (cmd is AgentCommand.Done) {
-                                        if (shouldPreventPrematureDone(stepIdx, prompt, lastTurnCompletedLines, instantCommands)) {
+                                        if (shouldPreventPrematureDone(stepIdx, plannerPrompt, lastTurnCompletedLines, instantCommands)) {
                                             addStep("Opening app — continuing multi-step task…")
                                             continue
                                         }
@@ -655,6 +724,7 @@ class AgentController(
                                         break
                                     }
                                     if (liveSettings.loopGuardEnabled && cmd.isMutating && loopGuard.recordAndCheckStuck(cmd.raw, preHash)) {
+                                        forceOcrNextTurn = true
                                         loopBreakHint = "Action '${cmd.raw}' changed nothing. Inspect Set-of-Mark #N boxes or scroll/press Search."
                                         addStep("Loop guard: adapting next step…")
                                         break
@@ -674,7 +744,7 @@ class AgentController(
                             if (!sawFirst && streamAttempt < 1 && (ex.code == 429 || ex.code >= 500)) {
                                 streamAttempt++
                                 addStep("${ex.vendor} busy (${ex.code}) — retrying…")
-                                delay(900L * streamAttempt)
+                                delay(750L * streamAttempt)
                                 continue
                             }
                             throw ex
@@ -686,7 +756,7 @@ class AgentController(
                         for (cmd in buffer.flush()) {
                             anyParsedCommand = true
                             if (cmd is AgentCommand.Done) {
-                                if (shouldPreventPrematureDone(stepIdx, prompt, lastTurnCompletedLines, instantCommands)) {
+                                if (shouldPreventPrematureDone(stepIdx, plannerPrompt, lastTurnCompletedLines, instantCommands)) {
                                     addStep("Continuing after app open…")
                                     continue
                                 }
@@ -713,7 +783,14 @@ class AgentController(
                     if (!stepActed && !anyParsedCommand) break
                     if (mode == ExecutionMode.GUIDE || mode == ExecutionMode.DRY_RUN) break
 
-                    delay(liveSettings.pacing.delayMs)
+                    ax?.awaitUiSettle(
+                        previousPkg = fgPkg,
+                        targetPkg = null,
+                        actionStartMs = System.currentTimeMillis() - 120L,
+                        maxWaitMs = speed.settleCapMs,
+                        settleDebounceMs = speed.settleDebounceMs
+                    ) ?: delay(speed.settleDebounceMs)
+
                     val retry = lastMutatingCmd
                     if ((liveSettings.checkEachStep || liveSettings.verificationMode == VerificationMode.DUAL) && retry != null) {
                         val postNodes = ax?.extractInteractiveNodes(null).orEmpty()
@@ -721,9 +798,10 @@ class AgentController(
                         if (postHash == preHash && retry is AgentCommand.PressElement) {
                             val target = nodes.firstOrNull { it.id == retry.id }
                             if (target != null) {
-                                TopHudOverlayService.animatePointerTap(target.bounds.exactCenterX(), target.bounds.exactCenterY(), "Retrying tap", liveSettings.arrowGlideMs)
+                                forceOcrNextTurn = true
+                                TopHudOverlayService.animatePointerTap(target.bounds.exactCenterX(), target.bounds.exactCenterY(), "Retrying tap", speed.glideMs)
                                 ax?.dispatchTap(target.bounds.exactCenterX(), target.bounds.exactCenterY())
-                                delay(350L)
+                                ax?.awaitUiSettle(fgPkg, null, System.currentTimeMillis(), 600L, 120L) ?: delay(220L)
                             }
                         }
                     }
@@ -980,16 +1058,16 @@ class AgentController(
                 if (s.showPointerArrow) {
                     TopHudOverlayService.animatePointerTap(dm.widthPixels * 0.5f, dm.heightPixels * 0.52f, "Opening ${cmd.target.take(16)}", s.arrowGlideMs)
                 }
+                val tOpen = System.currentTimeMillis()
                 val launchedPkg = launchTarget(cmd.target)
                 addStep("Opening ${cmd.target}")
-                val deadline = System.currentTimeMillis() + 4000L
-                while (System.currentTimeMillis() < deadline) {
-                    val cur = SkyDiveAccessibilityService.currentForegroundPackage
-                    if (launchedPkg != null && cur.equals(launchedPkg, ignoreCase = true)) break
-                    if (launchedPkg == null && !cur.equals(fgPkg, ignoreCase = true)) break
-                    delay(200L)
-                }
-                delay(400L)
+                ax?.awaitUiSettle(
+                    previousPkg = fgPkg,
+                    targetPkg = launchedPkg,
+                    actionStartMs = tOpen,
+                    maxWaitMs = 2400L,
+                    settleDebounceMs = 220L
+                ) ?: delay(600L)
             }
             is AgentCommand.SystemAction -> {
                 if (s.showPointerArrow) {
@@ -1203,6 +1281,58 @@ class AgentController(
         return decision
     }
 
+    private fun executeDeepLink(action: DeepLinkAction) {
+        when (action) {
+            is DeepLinkAction.YouTubeSearch -> {
+                val appIntent = Intent(Intent.ACTION_SEARCH).apply {
+                    setPackage(action.targetPackage)
+                    putExtra("query", action.query)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val launchedApp = runCatching { context.startActivity(appIntent); true }.getOrDefault(false)
+                if (!launchedApp) {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(action.searchUri())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }
+            }
+            is DeepLinkAction.WebSearch -> {
+                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(action.searchUrl())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (action.preferChrome) viewIntent.setPackage("com.android.chrome")
+                val launchedChrome = runCatching { context.startActivity(viewIntent); true }.getOrDefault(false)
+                if (!launchedChrome) {
+                    viewIntent.setPackage(null)
+                    runCatching { context.startActivity(viewIntent) }
+                }
+            }
+            is DeepLinkAction.OpenUrl -> {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(action.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            }
+            is DeepLinkAction.SystemSettings -> {
+                runCatching {
+                    context.startActivity(Intent(action.settingsAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            }
+            is DeepLinkAction.AppSearch -> {
+                val uri = when (action.packageName) {
+                    "com.android.vending" -> "market://search?q=${Uri.encode(action.query)}"
+                    "com.google.android.apps.maps" -> "geo:0,0?q=${Uri.encode(action.query)}"
+                    else -> null
+                }
+                if (uri != null) {
+                    val i = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).setPackage(action.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val ok = runCatching { context.startActivity(i); true }.getOrDefault(false)
+                    if (!ok) {
+                        i.setPackage(null)
+                        runCatching { context.startActivity(i) }
+                    }
+                }
+            }
+        }
+    }
+
     private fun launchTarget(target: String): String? {
         if (target.startsWith("http://", true) || target.startsWith("https://", true) || target.startsWith("mailto:", true)) {
             runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
@@ -1266,8 +1396,8 @@ class AgentController(
             done "summary"                 (ONLY when EVERY requested sub-task is completely finished!)
             point #N "label" | circle X Y R "label" | arrow X1 Y1 X2 Y2 "label" | clear
 
-            How to execute multi-step tasks reliably:
-            1. For multi-step prompts (e.g. "YouTube kholo aur Total Gaming search karo", "Chrome open karo, naya tab kholo aur weather search karo"), emit `task add "..."` for each milestone and finish ALL steps before emitting `done`.
+            How to execute multi-step tasks reliably & FAST:
+            1. For multi-step prompts (e.g. "YouTube kholo aur Total Gaming search karo", "Chrome open karo, naya tab kholo aur weather search karo"), emit `task add "..."` once and execute multiple SAFE consecutive actions visible on the SAME screen in 1 turn!
             2. NEVER emit `done` right after `open "App"` if the user still asked you to search, click, open a tab, type, play, or check anything!
             3. On Search flows (YouTube, Chrome, Play Store): use `type_and_search #N "query"` (or `press #N` -> next turn type + `press search`).
             4. Prefer `#N` IDs visible in the Set-of-Mark screenshot boxes and element list below.

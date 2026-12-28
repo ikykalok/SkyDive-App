@@ -35,4 +35,16 @@ class VoiceStitcherTest {
         assertTrue(decision is UtteranceStitcher.PushDecision.FlushImmediately)
         assertEquals("ruko", (decision as UtteranceStitcher.PushDecision.FlushImmediately).combined)
     }
+
+    @Test
+    fun preservesBufferedSegmentsForManualMicTapOffFlush() {
+        val stitcher = UtteranceStitcher(stitchWindowMs = 1600L)
+        stitcher.pushSegment("YouTube kholo", nowMs = 1_000L)
+        assertTrue(stitcher.hasPending())
+        assertEquals("YouTube kholo", stitcher.currentCombined())
+        val extraPartial = "aur Total Gaming search karo"
+        val combined = listOf(stitcher.flush(), extraPartial).filter { it.isNotBlank() }.joinToString(" ").trim()
+        assertEquals("YouTube kholo aur Total Gaming search karo", combined)
+        assertFalse(stitcher.hasPending())
+    }
 }

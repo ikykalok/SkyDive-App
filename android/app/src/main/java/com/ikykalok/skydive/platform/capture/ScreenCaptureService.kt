@@ -214,7 +214,7 @@ class ScreenCaptureService : Service() {
         mediaProjection = projection
 
         val metrics = resources.displayMetrics
-        val scale = (720f / metrics.widthPixels.coerceAtLeast(1)).coerceAtMost(1f)
+        val scale = (540f / metrics.widthPixels.coerceAtLeast(1)).coerceAtMost(1f)
         val w = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
         val h = (metrics.heightPixels * scale).toInt().coerceAtLeast(640)
         captureWidth = w
@@ -293,7 +293,7 @@ class ScreenCaptureService : Service() {
         previousGrid = grid
         latestFrameHash = grid.contentHashCode()
 
-        val quality = (settings?.jpegQuality ?: 68).coerceIn(30, 92)
+        val quality = (settings?.jpegQuality ?: 55).coerceIn(30, 92)
         val out = ByteArrayOutputStream()
         cropped.compress(Bitmap.CompressFormat.JPEG, quality, out)
         latestJpegFrame = out.toByteArray()

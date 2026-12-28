@@ -41,7 +41,10 @@ class MainActivity : ComponentActivity() {
         if (startVoiceAfterCapture) {
             startVoiceAfterCapture = false
             val app = application as SkyDiveApplication
-            app.agentController.startHandsFreeSession()
+            app.agentController.startFloatingSession()
+            if (app.agentController.currentSettings().minimizeOnStart) {
+                runCatching { moveTaskToBack(true) }
+            }
         }
     }
 
@@ -95,7 +98,10 @@ class MainActivity : ComponentActivity() {
 
     private fun requestCaptureThenStartSession(app: SkyDiveApplication) {
         if (ScreenCaptureService.isCapturing) {
-            app.agentController.startHandsFreeSession()
+            app.agentController.startFloatingSession()
+            if (app.agentController.currentSettings().minimizeOnStart) {
+                runCatching { moveTaskToBack(true) }
+            }
             return
         }
         startVoiceAfterCapture = true
@@ -104,7 +110,10 @@ class MainActivity : ComponentActivity() {
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
         }.onFailure {
             startVoiceAfterCapture = false
-            app.agentController.startHandsFreeSession()
+            app.agentController.startFloatingSession()
+            if (app.agentController.currentSettings().minimizeOnStart) {
+                runCatching { moveTaskToBack(true) }
+            }
         }
     }
 }

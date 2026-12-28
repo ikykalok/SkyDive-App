@@ -54,7 +54,8 @@
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.android.odml.**
 
-# Android Framework Components, Compose & FileProvider
+# Android Framework Components, Compose, DynamicAnimation & FileProvider
+-keep class androidx.dynamicanimation.** { *; }
 -keep class androidx.core.content.FileProvider { *; }
 -keep class com.ikykalok.skydive.platform.** { *; }
 -keep class com.ikykalok.skydive.MainActivity { *; }

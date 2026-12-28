@@ -53,7 +53,7 @@
 
 - **Buttons:** `Capsule` (`50%` corner radius), press scale `0.97`, minimum height `40dp` (Android) / `30–38pt` (macOS).
 - **Cards (`StationeryCard` / `SettingsCard`):** `10–14dp/pt` corner radius, `1dp/pt` hairline border (`rgba(42,40,37,0.14)`), `16dp/pt` padding, `12dp/pt` internal spacing.
-- **Top Floating HUD Pill:** `20–28dp` corner radius (fully rounded pill when idle, `20dp` when expanded with streaming text response), subtle elevation shadow on `#FAF8F0` paper fill with `1dp` hairline border.
+- **Top Floating HUD Pill / Minimal Orb:** On Android (`v1.0.5`), replaces bulky permanent bars with ONE sleek `56dp` draggable Floating Mic ON/OFF circle (`#FAF8F0` Ivory standby, `#034F46` Deep Forest Teal active + RMS ring, `#9C241E` Stop `■` working) plus a contextual auto-hiding top whisper/status toast (`#F5FAF8F0`, `20dp` radius) and hardware-layered `40dp` cursor arrow (`SpringAnimation`).
 - **Spacing Scale:** `4 / 6 / 8 / 12 / 16 / 20 / 24 / 32`.
 
 ---
