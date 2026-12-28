@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.5] - 2026-12-28
+- Official **SkyDive v1.0.5** release signed with our permanent release keystore for seamless **in-place updates (no uninstall required)**.
+- feat(android): SkyDive v1.0.5 — 5x speed engine, 120fps SpringAnimation cursor & single Floating Mic ON/OFF orb
+- Signed with SkyDive's permanent release keystore (SHA-256 verified).
+- Monotonic `versionCode` guarantees `SkyDive-v1.0.5.apk` installs straight over previous releases without uninstalling.
+- **Android APK:** `SkyDive-v1.0.5.apk` (API 26+)
+- **Checksums:** `SHA256SUMS.txt` (verify with `sha256sum -c SHA256SUMS.txt`)
+
 ## [1.0.4] - 2026-12-27
 - Official **SkyDive v1.0.4** release signed with our permanent release keystore for seamless **in-place updates (no uninstall required)**.
 - feat: SkyDive v1.0.4 permanent 401 fix, Set-of-Mark vision, Verify AI Brain, UtteranceStitcher & VAD
